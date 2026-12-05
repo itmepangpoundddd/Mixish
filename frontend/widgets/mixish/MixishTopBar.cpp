@@ -97,6 +97,16 @@ MixishTopBar::MixishTopBar(MixishSwitcher *switcher_, OBSBasic *main_, QWidget *
 	lastAction->setEnabled(false);
 	lastAction->setToolTip(tr("Last preset (not available yet)"));
 
+	/* MultiView: OBS already renders a complete multiview projector (scene
+	 * grid, names, safe areas, click to preview, double click to take it on
+	 * air), so Mixish only exposes it here and leaves the engine alone. */
+	auto *multiViewMenu = new QMenu(this);
+	multiViewMenu->addAction(tr("Open MultiView Window"), main, &OBSBasic::openMultiviewWindow);
+	multiViewMenu->addSeparator();
+	OBSBasic::AddProjectorMenuMonitors(multiViewMenu, main, &OBSBasic::OpenMultiviewProjector);
+	auto *multiViewButton = MakeMenuButton(tr("MultiView"), multiViewMenu);
+	multiViewButton->setToolTip(tr("MultiView: all inputs on one screen (window or monitor)"));
+
 	auto *fullscreenMenu = new QMenu(this);
 	fullscreenMenu->addAction(tr("Fullscreen Interface"), main->ui->actionFullscreenInterface,
 				  &QAction::trigger);

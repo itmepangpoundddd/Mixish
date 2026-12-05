@@ -21,12 +21,14 @@
 
 #include <QColor>
 #include <QFrame>
+#include <QPointer>
 #include <QVector>
 
 class MixishSwitcher;
+class QImage;
 class QLabel;
 class QPushButton;
-class ThumbnailView;
+class QTimer;
 
 class MixishInputTile : public QFrame {
 	Q_OBJECT
@@ -42,6 +44,8 @@ public:
 	void SetSelected(bool selected);
 	void RefreshName();
 	void UpdateColorTag();
+	/* Asks the live thumbnail for a frame right away instead of waiting for
+	 * the next tick (used on hover and after a rebuild). */
 	void RequestThumbnail();
 	void RefreshOverlayButtons();
 	void RefreshAudioState();
@@ -61,7 +65,8 @@ protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
-	void UpdateThumbnail(const QPixmap &pixmap);
+	void OnLiveTick();
+	void UpdateThumbnail(const QImage &image);
 	void ApplyState();
 	void OnOverlayClicked(int index);
 	OBSSource PrimaryAudioSource() const;
@@ -85,5 +90,6 @@ private:
 	QVector<QPushButton *> overlayButtons;
 	QPushButton *settingsButton = nullptr;
 	QPushButton *menuButton = nullptr;
-	ThumbnailView *thumbnailView = nullptr;
+	QPointer<QTimer> liveTimer;
+	int shotsInFlight = 0;
 };

@@ -82,6 +82,7 @@ private:
 	void ScheduleProbe(const QString &path, double duration, bool force = false);
 	void StopProbe();
 	bool EnsureProbeSource(const QString &initialPath);
+	OBSSource EnsureSecondarySource(OBSScene scene, obs_source_t *primary);
 
 	static QVector<MixishPlaylistItem> BuildItems(const QStringList &files);
 	static QVector<MixishPlaylistItem> ParseQueueFile(const QString &path);

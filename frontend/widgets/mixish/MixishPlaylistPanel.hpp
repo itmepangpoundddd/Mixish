@@ -19,6 +19,7 @@
 
 #include <QFrame>
 #include <QHash>
+#include <QListWidget>
 #include <QPair>
 #include <QPointer>
 #include <QString>
@@ -31,10 +32,33 @@ class MixishPlaylistManager;
 class MixishSwitcher;
 class QCheckBox;
 class QComboBox;
-class QListWidget;
+class QDropEvent;
 class QListWidgetItem;
 class QPushButton;
 class QTimer;
+
+/* Queue list that reports a drag as a new order instead of moving rows.
+ *
+ * The playlist is the single owner of the order, so the list never moves an
+ * item itself: a drop is turned into an order of old item indexes, the
+ * controller applies it and the list is rebuilt. That also keeps
+ * QListWidget from nesting a dropped item under another one. */
+class MixishQueueList : public QListWidget {
+	Q_OBJECT
+
+public:
+	explicit MixishQueueList(QWidget *parent = nullptr);
+
+	/* Order of old item indexes that results from dropping the given rows
+	 * at insertAt (a position among the rows that stay). */
+	QVector<int> OrderForRows(const QVector<int> &rows, int insertAt) const;
+
+signals:
+	void OrderChanged(const QVector<int> &order);
+
+protected:
+	void dropEvent(QDropEvent *event) override;
+};
 
 /* Playlist manager: a window where a queue is built out of the collection's
  * inputs. Left side lists every input, the right side is the queue; the
@@ -88,7 +112,7 @@ private:
 	QPushButton *deleteButton = nullptr;
 	QComboBox *nameCombo = nullptr;
 	QListWidget *availableList = nullptr;
-	QListWidget *queueList = nullptr;
+	MixishQueueList *queueList = nullptr;
 	QPushButton *addButton = nullptr;
 	QPushButton *removeButton = nullptr;
 	QPushButton *upButton = nullptr;
@@ -131,6 +155,7 @@ private:
 	void AddUrl();
 	void EditItem();
 	void RemoveItems();
+	void ClearQueue();
 	void MoveSelected(int delta);
 	void PlayOut();
 	void PlaySelected(QListWidgetItem *item);
@@ -145,7 +170,8 @@ private:
 	QComboBox *playlistCombo = nullptr;
 	QPushButton *newButton = nullptr;
 	QPushButton *deleteButton = nullptr;
-	QListWidget *list = nullptr;
+	QPushButton *clearButton = nullptr;
+	MixishQueueList *list = nullptr;
 	QPushButton *addButton = nullptr;
 	QPushButton *addUrlButton = nullptr;
 	QPushButton *editButton = nullptr;

@@ -240,18 +240,39 @@ MixishTransitionPanel::MixishTransitionPanel(MixishSwitcher *switcher_, OBSBasic
 	});
 	meterTimer->start();
 
+	/* CUT/FADE/FTB and the duration presets are pinned in their own block.
+	 * At 125-150% Windows scaling the column is shorter than its content and
+	 * an operator must not scroll around to hit FADE mid-show, so the block
+	 * keeps a fixed minimum height (it is never squeezed or sliced) and the
+	 * transition list below it gives up the space and scrolls instead. */
+	auto *controlsHost = new QWidget(this);
+	controlsHost->setObjectName(QStringLiteral("mixishTransitionControls"));
+	controlsHost->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+	auto *outer = new QVBoxLayout(controlsHost);
+	outer->setContentsMargins(MixishTheme::Space2, MixishTheme::Space2,
+				  MixishTheme::Space2, MixishTheme::Space2);
+	outer->setSpacing(MixishTheme::Space1);
+	columnLayout->addWidget(controlsHost);
+
 	auto *panelScroll = new QScrollArea(this);
 	panelScroll->setObjectName(QStringLiteral("mixishTransitionScroll"));
 	panelScroll->setFrameShape(QFrame::NoFrame);
 	panelScroll->setWidgetResizable(true);
 	panelScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 	panelScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+	panelScroll->setMinimumHeight(MixishTheme::ControlHeight);
 	transitionScroll = panelScroll;
 
+	/* The transition list is the only scrolling part of the column. */
 	auto *content = new QWidget(panelScroll);
 	content->setObjectName(QStringLiteral("mixishTransitionContent"));
+	customLayout = new QVBoxLayout(content);
+	customLayout->setContentsMargins(MixishTheme::Space2, 0, MixishTheme::Space2,
+					 MixishTheme::Space2);
+	customLayout->setSpacing(MixishTheme::Space1);
+	customLayout->setAlignment(Qt::AlignTop);
 	panelScroll->setWidget(content);
-	columnLayout->addWidget(panelScroll);
+	columnLayout->addWidget(panelScroll, 1);
 
 	/* The manual T-bar is pinned below the scrolling transition list so it
 	 * is always visible and reachable at 1366x768. */
@@ -264,11 +285,6 @@ MixishTransitionPanel::MixishTransitionPanel(MixishSwitcher *switcher_, OBSBasic
 	tBar = new MixishTBar(tBarHost);
 	tBarLayout->addWidget(tBar);
 	columnLayout->addWidget(tBarHost);
-
-	auto *outer = new QVBoxLayout(content);
-	outer->setContentsMargins(MixishTheme::Space2, MixishTheme::Space2,
-				  MixishTheme::Space2, MixishTheme::Space2);
-	outer->setSpacing(MixishTheme::Space1);
 
 	auto *headerRow = new QHBoxLayout();
 	headerRow->setSpacing(MixishTheme::Space1);
@@ -312,24 +328,6 @@ MixishTransitionPanel::MixishTransitionPanel(MixishSwitcher *switcher_, OBSBasic
 	fadeButton->setToolTip(tr("Fade Preview to Program"));
 	outer->addWidget(fadeButton);
 
-	auto *scrollArea = new QScrollArea(this);
-	customScroll = scrollArea;
-	scrollArea->setObjectName(QStringLiteral("mixishTransitionList"));
-	scrollArea->setFrameShape(QFrame::NoFrame);
-	scrollArea->setWidgetResizable(true);
-	scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-	scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-	scrollArea->setMinimumHeight(0);
-
-	auto *customWidget = new QWidget(scrollArea);
-	customWidget->setObjectName(QStringLiteral("mixishTransitionListContent"));
-	customLayout = new QVBoxLayout(customWidget);
-	customLayout->setContentsMargins(0, 0, 0, 0);
-	customLayout->setSpacing(MixishTheme::Space1);
-	customLayout->setAlignment(Qt::AlignTop);
-	scrollArea->setWidget(customWidget);
-	outer->addWidget(scrollArea);
-
 	ftbButton = new QPushButton(tr("FTB"), this);
 	ftbButton->setObjectName(QStringLiteral("mixishFtbButton"));
 	MixishTheme::SetVariant(ftbButton, "secondary");
@@ -367,6 +365,13 @@ MixishTransitionPanel::MixishTransitionPanel(MixishSwitcher *switcher_, OBSBasic
 	durationSpin->setFixedHeight(MixishTheme::CompactHeight);
 	durationSpin->setToolTip(tr("Transition duration in milliseconds"));
 	headerRow->insertWidget(2, durationSpin);
+
+	/* Header row + CUT + FADE + FTB + presets, plus four gaps. Keeping this
+	 * explicit means the pinned block cannot collapse when the window is
+	 * short; the scroll area above absorbs the missing height. */
+	controlsHost->setMinimumHeight(MixishTheme::Space2 * 2 + MixishTheme::IconButtonSize +
+				       MixishTheme::ControlHeight * 3 + MixishTheme::CompactHeight +
+				       MixishTheme::Space1 * 4);
 
 	outer->addStretch(1);
 
@@ -442,19 +447,6 @@ void MixishTransitionPanel::RefreshTransitions()
 
 		const QString name = switcher->TransitionName(uuid);
 		AddTransitionButton(uuid, name.isEmpty() ? tr("Transition") : name);
-	}
-
-	const int count = transitionButtons.size();
-	const int buttonHeight = MixishTheme::ControlHeight;
-	const int spacing = MixishTheme::Space1;
-	int height = count > 0 ? count * buttonHeight + (count - 1) * spacing : 0;
-
-	if (customScroll) {
-		/* The outer column scrolls; this list must not create a second
-		 * nested scrollbar. Size it to its content. */
-		customScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-		customScroll->setFixedHeight(height);
-		customScroll->setVisible(count > 0);
 	}
 
 	UpdateActiveState();

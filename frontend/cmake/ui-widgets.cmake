@@ -89,6 +89,8 @@ target_sources(
     widgets/mixish/MixishProgramTransport.hpp
     widgets/mixish/MixishRecordingSettings.cpp
     widgets/mixish/MixishRecordingSettings.hpp
+    widgets/mixish/MixishReplayController.cpp
+    widgets/mixish/MixishReplayController.hpp
     widgets/mixish/MixishSplash.cpp
     widgets/mixish/MixishSplash.hpp
     widgets/mixish/MixishStreamingSettings.cpp
@@ -99,6 +101,12 @@ target_sources(
     widgets/mixish/MixishTBar.hpp
     widgets/mixish/MixishTheme.cpp
     widgets/mixish/MixishTheme.hpp
+    widgets/mixish/MixishPlaylistSelfTest.cpp
+    widgets/mixish/MixishPlaylistSelfTest.hpp
+    widgets/mixish/MixishTitleEditor.cpp
+    widgets/mixish/MixishTitleEditor.hpp
+    widgets/mixish/MixishTitleSelfTest.cpp
+    widgets/mixish/MixishTitleSelfTest.hpp
     widgets/mixish/MixishTopBar.cpp
     widgets/mixish/MixishTopBar.hpp
     widgets/mixish/MixishTransitionPanel.cpp

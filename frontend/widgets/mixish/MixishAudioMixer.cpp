@@ -30,6 +30,7 @@
 #include <QPainter>
 #include <QScrollArea>
 #include <QShowEvent>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QTimer>
 #include <QToolButton>
@@ -286,7 +287,10 @@ MixishAudioMixer::MixishAudioMixer(MixishSwitcher *switcher_, QWidget *parent)
 	scrollArea->setFrameShape(QFrame::NoFrame);
 	scrollArea->setWidgetResizable(true);
 	scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-	scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	/* A strip is taller than a short mixer window; scrolling keeps the
+	 * AFV row at the foot of the card instead of squeezing the fader and
+	 * letting its own buttons paint over them. */
+	scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
 	rowsHost = new QWidget(scrollArea);
 	rowsHost->setObjectName(QStringLiteral("mixishMixerRows"));
@@ -313,6 +317,10 @@ MixishAudioMixer::MixishAudioMixer(MixishSwitcher *switcher_, QWidget *parent)
 	connect(refreshTimer, &QTimer::timeout, this, &MixishAudioMixer::Refresh);
 	refreshTimer->start();
 
+	if (switcher)
+		connect(switcher, &MixishSwitcher::AFVChanged, this,
+			&MixishAudioMixer::UpdateAFVStates);
+
 	MixishTheme::Apply(this);
 
 	BuildMaster();
@@ -329,6 +337,7 @@ void MixishAudioMixer::Refresh()
 {
 	EnsureProgramMixAlive();
 	RebuildRows();
+	UpdateAFVStates();
 }
 
 void MixishAudioMixer::EnsureProgramMixAlive()
@@ -433,6 +442,35 @@ void MixishAudioMixer::BuildMaster()
 	UpdateMasterGain();
 }
 
+void MixishAudioMixer::UpdateAFVStates()
+{
+	if (!switcher)
+		return;
+
+	for (const AFVButton &entry : afvButtons) {
+		if (!entry.button)
+			continue;
+
+		OBSSource source = OBSGetStrongRef(entry.source);
+		if (!source)
+			continue;
+
+		const bool enabled = MixishSwitcher::IsAFVEnabled(source);
+		const bool muted = switcher->IsAFVMuted(source);
+
+		QSignalBlocker block(entry.button);
+		entry.button->setChecked(enabled);
+
+		const QString state = !enabled ? QStringLiteral("off")
+					      : muted ? QStringLiteral("muted")
+						      : QStringLiteral("on");
+		if (entry.button->property("afvState").toString() != state) {
+			entry.button->setProperty("afvState", state);
+			MixishTheme::Apply(entry.button);
+		}
+	}
+}
+
 void MixishAudioMixer::UpdateMasterGain()
 {
 	if (!masterSlider)
@@ -483,6 +521,7 @@ void MixishAudioMixer::RebuildRows()
 		delete item;
 	}
 	emptyLabel = nullptr;
+	afvButtons.clear();
 
 	if (sources.empty()) {
 		emptyLabel = new QLabel(tr("No audio inputs"), rowsHost);
@@ -496,21 +535,47 @@ void MixishAudioMixer::RebuildRows()
 		auto *card = new QFrame(rowsHost);
 		card->setObjectName(QStringLiteral("mixishMixerCard"));
 		card->setFixedWidth(80);
-		card->setMinimumHeight(140);
 		card->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 
 		auto *cardLayout = new QVBoxLayout(card);
 		cardLayout->setContentsMargins(MixishTheme::Space1, MixishTheme::Space1,
 					       MixishTheme::Space1, MixishTheme::Space1);
-		cardLayout->setSpacing(0);
+		cardLayout->setSpacing(2);
 
 		auto *control = new VolumeControl(source, card, true);
 		control->setObjectName(QStringLiteral("mixishMixerRow"));
-		control->setMinimumHeight(140);
+		/* No fixed strip height: the card takes the fader's own size hint
+		 * plus the AFV row, so the two never share the same pixels. */
 		control->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 		control->setToolTip(QString::fromUtf8(obs_source_get_name(source)));
 		HideCategoryLabels(control);
 		cardLayout->addWidget(control);
+
+		auto *afv = new QToolButton(card);
+		afv->setObjectName(QStringLiteral("mixishAfvButton"));
+		afv->setText(QStringLiteral("AFV"));
+		afv->setCheckable(true);
+		afv->setChecked(MixishSwitcher::IsAFVEnabled(source));
+		afv->setFixedHeight(18);
+		afv->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+		afv->setCursor(Qt::PointingHandCursor);
+		afv->setToolTip(tr("Audio Follow Video: audible only while this input is on "
+				   "Program, a running transition or an active overlay"));
+		cardLayout->addWidget(afv);
+
+		AFVButton entry;
+		entry.source = OBSGetWeakRef(source);
+		entry.button = afv;
+		afvButtons.push_back(entry);
+
+		const OBSWeakSource weak = OBSGetWeakRef(source);
+		connect(afv, &QToolButton::clicked, this, [this, weak](bool on) {
+			OBSSource target = OBSGetStrongRef(weak);
+			if (!target || !switcher)
+				return;
+			switcher->SetAFVEnabled(target, on);
+		});
+
 		rowLayout->addWidget(card);
 	}
 

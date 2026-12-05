@@ -80,7 +80,6 @@ private:
 	OBSBasic *main = nullptr;
 
 	QPointer<QVBoxLayout> customLayout;
-	QPointer<QScrollArea> customScroll;
 	QPointer<QScrollArea> transitionScroll;
 	QPointer<QPushButton> cutButton;
 	QPointer<QPushButton> fadeButton;

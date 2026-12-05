@@ -20,7 +20,10 @@
 #include <obs.hpp>
 
 #include <QDialog>
+#include <QPointer>
 
+class MixishSwitcher;
+class MixishTitleEditor;
 class OBSBasic;
 class OBSPropertiesView;
 class OBSQTDisplay;
@@ -41,7 +44,8 @@ class MixishInputProperties : public QDialog {
 	Q_OBJECT
 
 public:
-	MixishInputProperties(QWidget *parent, OBSBasic *main, OBSScene scene, OBSSource source, int number);
+	MixishInputProperties(QWidget *parent, OBSBasic *main, MixishSwitcher *switcher,
+			      OBSScene scene, OBSSource source, int number);
 	~MixishInputProperties() override;
 
 protected:
@@ -50,6 +54,7 @@ protected:
 private slots:
 	void PopulateSections();
 	void UpdateTitle();
+	void UpdateAFVStatus();
 
 private:
 	void BuildUi();
@@ -64,6 +69,7 @@ private:
 	static void DrawPreview(void *data, uint32_t cx, uint32_t cy);
 
 	OBSBasic *main = nullptr;
+	MixishSwitcher *switcher = nullptr;
 	OBSSource sceneSource;
 	OBSSource source;
 	int number = 0;
@@ -79,6 +85,8 @@ private:
 	OBSPropertiesView *view = nullptr;
 	OBSQTDisplay *preview = nullptr;
 	QGroupBox *playbackGroup = nullptr;
+	QLabel *afvStatus = nullptr;
+	QPointer<MixishTitleEditor> titleEditor;
 	QCheckBox *playWithTransitionBox = nullptr;
 	QCheckBox *restartWithTransitionBox = nullptr;
 	QCheckBox *pauseAfterTransitionBox = nullptr;

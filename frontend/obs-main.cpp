@@ -72,7 +72,11 @@ bool opt_start_virtualcam = false;
 bool opt_minimize_tray = false;
 bool opt_allow_opengl = false;
 bool opt_always_on_top = false;
-bool opt_disable_updater = false;
+/* Mixish is its own product, not an OBS Studio install: the built-in
+ * updater would download an OBS Studio manifest and offer to install an
+ * OBS Studio build over Mixish. Keep it off unconditionally; there is no
+ * command line switch that turns it back on. */
+bool opt_disable_updater = true;
 bool opt_disable_missing_files_check = false;
 string opt_starting_collection;
 string opt_starting_profile;

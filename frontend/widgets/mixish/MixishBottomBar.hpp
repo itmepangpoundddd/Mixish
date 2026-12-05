@@ -19,9 +19,11 @@
 
 #include <QElapsedTimer>
 #include <QFrame>
+#include <QVector>
 
 class MixishSwitcher;
 class QAction;
+class QLabel;
 class QMenu;
 class QPushButton;
 class QTimer;
@@ -42,6 +44,7 @@ public:
 
 private:
 	static QString FormatDuration(qint64 ms);
+	void RefreshReplay();
 
 	MixishSwitcher *switcher = nullptr;
 
@@ -49,6 +52,14 @@ private:
 	QMenu *addInputMenu = nullptr;
 
 	QPushButton *playlistButton = nullptr;
+
+	QPushButton *replayButton = nullptr;
+	QToolButton *replayMenuButton = nullptr;
+	QLabel *replaySoonBadge = nullptr;
+	QMenu *replayMenu = nullptr;
+	QAction *replayToggleAction = nullptr;
+	QAction *replayOpenFolderAction = nullptr;
+	QVector<QAction *> replayLengthActions;
 
 	QToolButton *recordSettingsButton = nullptr;
 	QPushButton *recordButton = nullptr;

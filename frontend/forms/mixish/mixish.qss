@@ -136,6 +136,15 @@ QToolButton[mixishVariant="danger"]:pressed {
 	color: #F7F7F2;
 }
 
+/* OBS's theme caps every QPushButton (max-height plus vertical margins from
+ * its generic QPushButton rule), which shrinks a 32px Mixish button to 28 and
+ * leaves it floating next to a 32px icon button. The variants above own the
+ * height, so drop the theme's box here. */
+QPushButton[mixishVariant] {
+	margin: 0px;
+	max-height: 16777215px;
+}
+
 /* ------------------------------------------------------- button states */
 QPushButton[mixishState="selected"],
 QToolButton[mixishState="selected"] {
@@ -439,7 +448,7 @@ QListWidget#mixishPlaylistAvailable {
 QListWidget#mixishPlaylistList::item,
 QListWidget#mixishPlaylistAvailable::item {
 	color: #D8D8D8;
-	padding: 4px 6px;
+	padding: 3px 6px;
 	border-radius: 3px;
 }
 QListWidget#mixishPlaylistList::item:selected,
@@ -460,6 +469,12 @@ QPushButton#mixishPlaylistAutoNext[mixishState="selected"] {
 QPushButton#mixishPlaylistAutoNext[mixishState="selected"]:hover {
 	background-color: #25B487;
 	border-color: #25B487;
+}
+/* The playlist panel is narrow: tighter padding keeps every label readable
+ * in the four-column transport grid instead of clipping it. */
+QFrame#mixishPlaylistPanel QPushButton {
+	padding: 0 2px;
+	font-size: 11px;
 }
 QFrame#mixishMixerCard {
 	background-color: #202020;
@@ -555,10 +570,55 @@ QToolButton#mixishMasterMute:checked {
 	color: #FFFFFF;
 }
 
+/* AFV per channel strip: off = grey, on air = green, off air = amber. */
+QToolButton#mixishAfvButton {
+	background: transparent;
+	border: 1px solid #3A3A3A;
+	border-radius: 3px;
+	color: #B8B8B8;
+	font-size: 9px;
+	font-weight: 700;
+	padding: 0px;
+}
+QToolButton#mixishAfvButton:hover {
+	border-color: #4C8DFF;
+	color: #F1F1F1;
+}
+QToolButton#mixishAfvButton:checked {
+	background-color: #1D9E75;
+	border-color: #1D9E75;
+	color: #F7F7F2;
+}
+QToolButton#mixishAfvButton[afvState="muted"] {
+	background-color: #6E520D;
+	border-color: #E8C13A;
+	color: #E8C13A;
+}
+QLabel#mixishAfvStatus {
+	font-size: 11px;
+}
+QLabel#mixishAfvStatus[mixishRole="afvOn"] {
+	color: #37D247;
+}
+QLabel#mixishAfvStatus[mixishRole="afvMuted"] {
+	color: #E8C13A;
+}
+
 /* --------------------------------------------------------------- bottom bar */
 QFrame#mixishBottomBar {
 	background-color: #181818;
 	border-top: 1px solid #3A3A3A;
+}
+
+/* Feature that is present but not finished yet (Instant Replay). */
+QLabel#mixishSoonBadge {
+	background-color: #332A10;
+	border: 1px solid #6E5210;
+	border-radius: 3px;
+	color: #E8C13A;
+	font-size: 9px;
+	font-weight: 700;
+	padding: 1px 4px;
 }
 
 /* Split button: a text action welded to a trailing gear segment, so Record and

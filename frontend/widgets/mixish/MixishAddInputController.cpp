@@ -18,6 +18,7 @@
 #include "MixishAddInputController.hpp"
 #include "MixishPlaylistManager.hpp"
 #include "MixishSwitcher.hpp"
+#include "MixishTitleEditor.hpp"
 #include "MixishTheme.hpp"
 
 #include <dialogs/OBSBasicSourceSelect.hpp>
@@ -51,6 +52,7 @@ static constexpr int kUnversionedIdRole = Qt::UserRole + 1;
 static constexpr int kRecentTypeLimit = 5;
 static constexpr int kRecentMediaLimit = 10;
 static constexpr const char *kPlaylistTypeId = "mixish_playlist";
+static constexpr const char *kTitleTypeId = "mixish_title";
 
 static QString RecentConfigString(const char *key)
 {
@@ -110,6 +112,7 @@ void MixishAddInputController::Setup()
 
 	RemoveUnsupportedTypeItems();
 	AddPlaylistTypeItem();
+	AddTitleTypeItem();
 
 	BuildRecentTypesRow();
 	BuildMediaPanel();
@@ -214,6 +217,36 @@ void MixishAddInputController::AddPlaylistTypeItem()
 
 	if (mediaRow >= 0)
 		typeList->insertItem(mediaRow + 1, item);
+	else
+		typeList->addItem(item);
+}
+
+void MixishAddInputController::AddTitleTypeItem()
+{
+	if (!typeList || FindTypeItem(QString::fromLatin1(kTitleTypeId)))
+		return;
+
+	/* Title is a Mixish type built on text_gdiplus. The icon ships in the
+	 * resource bundle; a theme: path is not a real file path for QIcon and
+	 * only produced "Cannot open file" noise in the log. */
+	QIcon icon(QStringLiteral(":/res/images/sources/title.svg"));
+
+	auto *item = new QListWidgetItem(icon, tr("Title"));
+	item->setData(kUnversionedIdRole, QString::fromLatin1(kTitleTypeId));
+	item->setToolTip(tr("Text and lower-third input with preset layouts and live editing"));
+
+	int textRow = -1;
+	for (int i = 0; i < typeList->count(); ++i) {
+		QListWidgetItem *typeItem = typeList->item(i);
+		if (!typeItem)
+			continue;
+		const QString type = typeItem->data(kUnversionedIdRole).toString();
+		if (type == QStringLiteral("text_gdiplus") || type == QStringLiteral("text_ft2_source"))
+			textRow = i;
+	}
+
+	if (textRow >= 0)
+		typeList->insertItem(textRow + 1, item);
 	else
 		typeList->addItem(item);
 }
@@ -553,6 +586,8 @@ QString MixishAddInputController::TypeDescription(const QString &type) const
 		return tr("Cycle through a folder of images.");
 	if (type == QStringLiteral("text_gdiplus") || type == QStringLiteral("text_ft2_source"))
 		return tr("Render text, titles, or lower-thirds with fonts and effects.");
+	if (type == QString::fromLatin1(kTitleTypeId))
+		return tr("Text and lower-third input with one or two lines, preset layouts, colors and a safe margin. Edit it live from Properties.");
 	if (type == QStringLiteral("mixish_timer"))
 		return tr("Show a realtime clock, countdown, or stopwatch. Configure the mode, font, colors, outline and canvas size in Properties.");
 	if (type == QString::fromLatin1(kPlaylistTypeId))
@@ -615,6 +650,11 @@ void MixishAddInputController::CreateInput()
 
 	if (type == QString::fromLatin1(kPlaylistTypeId)) {
 		CreatePlaylistInput();
+		return;
+	}
+
+	if (type == QString::fromLatin1(kTitleTypeId)) {
+		CreateTitleInput();
 		return;
 	}
 
@@ -697,6 +737,40 @@ void MixishAddInputController::CreatePlaylistInput()
 	for (const QString &file : files)
 		AddRecentMedia(file);
 
+	dialog->close();
+}
+
+void MixishAddInputController::CreateTitleInput()
+{
+	QString baseName = tr("Title");
+	std::string name = baseName.toStdString();
+	for (int suffix = 2;; ++suffix) {
+		OBSSourceAutoRelease existing = obs_get_source_by_name(name.c_str());
+		if (!existing)
+			break;
+		name = baseName.toStdString() + " " + std::to_string(suffix);
+	}
+
+	OBSDataAutoRelease settings = obs_data_create();
+	OBSSourceAutoRelease source = obs_source_create("text_gdiplus", name.c_str(), settings, nullptr);
+	if (!source) {
+		QMessageBox::warning(dialog, tr("Add Input"), tr("Unable to create the title."));
+		return;
+	}
+
+	MixishTitle::WriteDefaults(source);
+
+	const int number = numberSpin ? numberSpin->value() : 0;
+	OBSScene scene = switcher->CreateInputScene(OBSSource(source.Get()), number);
+	if (!scene) {
+		QMessageBox::warning(dialog, tr("Add Input"), tr("Unable to create the title scene."));
+		return;
+	}
+
+	MixishTitle::Apply(source, obs_scene_from_source(obs_scene_get_source(scene)));
+
+	AddRecentType(QString::fromLatin1(kTitleTypeId));
+	switcher->OpenInputProperties(scene, number);
 	dialog->close();
 }
 

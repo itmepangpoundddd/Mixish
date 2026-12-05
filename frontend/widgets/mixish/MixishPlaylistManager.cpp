@@ -173,7 +173,8 @@ MixishPlaylistController *MixishPlaylistManager::CreatePlaylist(const QStringLis
 	for (int suffix = 1;; ++suffix) {
 		const QString candidate =
 			suffix == 1 ? tr("Playlist") : tr("Playlist %1").arg(suffix);
-		if (!SourceNameExists(candidate) && !SourceNameExists(candidate + tr(" Media"))) {
+		if (!SourceNameExists(candidate) && !SourceNameExists(candidate + tr(" Media")) &&
+		    !SourceNameExists(candidate + tr(" Media") + QStringLiteral(" B"))) {
 			base = candidate;
 			break;
 		}
@@ -217,9 +218,12 @@ MixishPlaylistController *MixishPlaylistManager::CreatePlaylist(const QStringLis
 	const QString sceneUuid = QString::fromUtf8(obs_source_get_uuid(sceneSource));
 	const QString mediaUuid = QString::fromUtf8(obs_source_get_uuid(source.Get()));
 
+	/* Gapless needs a second decoder in the same hidden scene. */
+	OBSSource second = EnsureSecondarySource(scene, source.Get());
+
 	auto *controller =
 		new MixishPlaylistController(this, sceneUuid, mediaUuid, items);
-	controller->SetScene(scene, source.Get());
+	controller->SetScene(scene, source.Get(), second.Get());
 	controller->RestoreCurrent(false);
 	controller->StopIfHidden();
 	playlists.push_back(controller);
@@ -286,11 +290,58 @@ bool MixishPlaylistManager::IsPlaylistSource(obs_source_t *source) const
 		return false;
 
 	for (MixishPlaylistController *controller : playlists) {
-		if (controller && controller->MediaSource() == source)
+		if (controller && controller->OwnsSource(source))
 			return true;
 	}
 
 	return false;
+}
+
+/* The second (preload) media source of a playlist scene.
+ *
+ * New playlists get it from CreatePlaylist(). Collections written by 0.0.3
+ * only hold one media source, so the idle source is created on load and
+ * saved with the collection from then on. */
+OBSSource MixishPlaylistManager::EnsureSecondarySource(OBSScene scene, obs_source_t *primary)
+{
+	if (!scene || !primary)
+		return OBSSource();
+
+	const QString primaryName = QString::fromUtf8(obs_source_get_name(primary));
+	const QString secondaryName = primaryName + QStringLiteral(" B");
+
+	obs_sceneitem_t *existing = obs_scene_find_source(scene, secondaryName.toUtf8().constData());
+	if (existing) {
+		obs_source_t *source = obs_sceneitem_get_source(existing);
+		return source ? OBSSource(source) : OBSSource();
+	}
+
+	OBSDataAutoRelease settings = obs_source_get_settings(primary);
+	obs_data_set_bool(settings, "looping", false);
+	obs_data_set_bool(settings, "clear_on_media_end", false);
+	obs_data_set_bool(settings, "restart_on_activate", false);
+	obs_data_set_bool(settings, "close_when_inactive", false);
+	/* Nothing is loaded until a preload starts. */
+	obs_data_set_bool(settings, "is_local_file", false);
+	obs_data_set_string(settings, "input", "");
+	obs_data_set_string(settings, "local_file", "");
+
+	OBSSourceAutoRelease source = obs_source_create("ffmpeg_source", secondaryName.toUtf8().constData(),
+							settings, nullptr);
+	if (!source) {
+		blog(LOG_WARNING, "Mixish playlist: unable to create the preload media source");
+		return OBSSource();
+	}
+
+	obs_sceneitem_t *item = obs_scene_add(scene, source.Get());
+	if (item)
+		obs_sceneitem_set_visible(item, false);
+	obs_source_set_muted(source.Get(), true);
+
+	blog(LOG_INFO, "Mixish playlist: created preload source '%s'",
+	     secondaryName.toUtf8().constData());
+
+	return OBSSource(source.Get());
 }
 
 void MixishPlaylistManager::OnSceneCollectionLoaded()
@@ -464,9 +515,11 @@ void MixishPlaylistManager::LoadState()
 						continue;
 					}
 
-					auto *controller = new MixishPlaylistController(
+					OBSSource second = EnsureSecondarySource(scene, media.Get());
+
+				auto *controller = new MixishPlaylistController(
 						this, sceneUuid, mediaUuid, items);
-					controller->SetScene(scene, media.Get());
+					controller->SetScene(scene, media.Get(), second.Get());
 					controller->Load(record);
 					playlists.push_back(controller);
 				}

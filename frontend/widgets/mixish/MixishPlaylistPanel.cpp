@@ -39,7 +39,10 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QAbstractItemView>
+#include <QDropEvent>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
@@ -49,7 +52,8 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
-#include <QVBoxLayout>
+
+#include <algorithm>
 
 #include "moc_MixishPlaylistPanel.cpp"
 
@@ -113,6 +117,101 @@ QString FileFilter()
 
 } // namespace
 
+MixishQueueList::MixishQueueList(QWidget *parent) : QListWidget(parent)
+{
+	setDragEnabled(true);
+	setAcceptDrops(true);
+	setDropIndicatorShown(true);
+	/* DragDrop, not InternalMove: the drop handler below only reports the
+	 * new order, so QListWidget must not copy or nest rows itself. */
+	setDragDropMode(QAbstractItemView::DragDrop);
+	setDefaultDropAction(Qt::MoveAction);
+
+	/* A long file name used to widen the row past the viewport and bring up
+	 * a horizontal scrollbar; the queue sits in a narrow panel, so the text
+	 * is elided instead (the panel items keep the full path in a tooltip). */
+	setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	setTextElideMode(Qt::ElideRight);
+	setWordWrap(false);
+}
+
+QVector<int> MixishQueueList::OrderForRows(const QVector<int> &rows, int insertAt) const
+{
+	QVector<int> values;
+	values.reserve(count());
+	for (int row = 0; row < count(); ++row) {
+		QListWidgetItem *rowItem = item(row);
+		values.push_back(rowItem ? rowItem->data(Qt::UserRole).toInt() : row);
+	}
+	if (values.isEmpty())
+		return values;
+
+	QVector<bool> moving(values.size(), false);
+	QVector<int> movedValues;
+	QVector<int> sorted = rows;
+	std::sort(sorted.begin(), sorted.end());
+	for (int row : sorted) {
+		if (row < 0 || row >= values.size() || moving[row])
+			continue;
+		moving[row] = true;
+		movedValues.push_back(values[row]);
+	}
+	if (movedValues.isEmpty())
+		return values;
+
+	QVector<int> order;
+	order.reserve(values.size());
+	for (int row = 0; row < values.size(); ++row) {
+		if (!moving[row])
+			order.push_back(values[row]);
+	}
+
+	insertAt = qBound(0, insertAt, order.size());
+	for (int i = 0; i < movedValues.size(); ++i)
+		order.insert(insertAt + i, movedValues[i]);
+
+	return order;
+}
+
+void MixishQueueList::dropEvent(QDropEvent *event)
+{
+	if (event->source() != this) {
+		QListWidget::dropEvent(event);
+		return;
+	}
+
+	QVector<int> rows;
+	for (QListWidgetItem *selected : selectedItems()) {
+		if (selected)
+			rows.push_back(row(selected));
+	}
+	if (rows.isEmpty()) {
+		event->ignore();
+		return;
+	}
+
+	const QPoint position = event->position().toPoint();
+	int target = count();
+	const QModelIndex index = indexAt(position);
+	if (index.isValid()) {
+		const QRect rect = visualRect(index);
+		target = index.row() + (position.y() > rect.center().y() ? 1 : 0);
+	}
+
+	/* The move removes the dragged rows first, so the insertion point is
+	 * shifted back by however many of them sat above it. */
+	int above = 0;
+	for (int row : rows) {
+		if (row < target)
+			++above;
+	}
+
+	event->setDropAction(Qt::IgnoreAction);
+	event->accept();
+
+	emit OrderChanged(OrderForRows(rows, target - above));
+}
+
 MixishPlaylistPanel::MixishPlaylistPanel(MixishSwitcher *switcher_, QWidget *parent)
 	: QFrame(parent),
 	  switcher(switcher_),
@@ -120,11 +219,14 @@ MixishPlaylistPanel::MixishPlaylistPanel(MixishSwitcher *switcher_, QWidget *par
 {
 	setObjectName(QStringLiteral("mixishPlaylistPanel"));
 	setMinimumWidth(300);
-	setMinimumHeight(300);
+	/* The panel shares the inputs bar with the tiles, so it has to fit in a
+	 * short bar: the transport grid below the list must stay visible instead of
+	 * being clipped by the tab's own minimum height. */
+	setMinimumHeight(180);
 
 	auto *layout = new QVBoxLayout(this);
-	layout->setContentsMargins(MixishTheme::Space2, MixishTheme::Space2,
-				   MixishTheme::Space2, MixishTheme::Space2);
+	layout->setContentsMargins(MixishTheme::Space1, MixishTheme::Space1,
+				   MixishTheme::Space1, MixishTheme::Space1);
 	layout->setSpacing(MixishTheme::Space1);
 
 	auto *toolbar = new QHBoxLayout();
@@ -149,9 +251,11 @@ MixishPlaylistPanel::MixishPlaylistPanel(MixishSwitcher *switcher_, QWidget *par
 	newButton = makeCompactButton(toolbar, tr("New"), QStringLiteral("mixishPlaylistNew"));
 	deleteButton =
 		makeCompactButton(toolbar, tr("Delete"), QStringLiteral("mixishPlaylistDelete"));
+	clearButton = makeCompactButton(toolbar, tr("Clear"), QStringLiteral("mixishPlaylistClear"));
 
 	newButton->setToolTip(tr("Create an empty playlist input"));
 	deleteButton->setToolTip(tr("Delete this playlist input and its queue"));
+	clearButton->setToolTip(tr("Remove every item from this playlist after asking"));
 	layout->addLayout(toolbar);
 
 	auto *editRow = new QHBoxLayout();
@@ -173,17 +277,19 @@ MixishPlaylistPanel::MixishPlaylistPanel(MixishSwitcher *switcher_, QWidget *par
 	auto *middle = new QHBoxLayout();
 	middle->setSpacing(MixishTheme::Space1);
 
-	list = new QListWidget(this);
+	list = new MixishQueueList(this);
 	list->setObjectName(QStringLiteral("mixishPlaylistList"));
 	list->setSelectionMode(QAbstractItemView::ExtendedSelection);
 	list->setUniformItemSizes(true);
-	list->setMinimumHeight(80);
+	list->setMinimumWidth(120);
+	list->setMinimumHeight(56);
+	list->setToolTip(tr("Drag items to reorder the queue"));
 	middle->addWidget(list, 1);
 
 	auto makeOrderButton = [this](QVBoxLayout *column, const QString &text, const QString &name) {
 		auto *button = new QPushButton(text, this);
 		button->setObjectName(name);
-		button->setFixedSize(MixishTheme::IconButtonSize, MixishTheme::IconButtonSize);
+		button->setFixedSize(MixishTheme::CompactHeight, MixishTheme::CompactHeight);
 		button->setFocusPolicy(Qt::NoFocus);
 		MixishTheme::SetVariant(button, "secondary");
 		column->addWidget(button);
@@ -205,7 +311,8 @@ MixishPlaylistPanel::MixishPlaylistPanel(MixishSwitcher *switcher_, QWidget *par
 	layout->addLayout(middle, 1);
 
 	/* One grid for every transport/option button: the panel is narrow, so
-	 * equal columns keep the buttons from overlapping each other. */
+	 * equal columns keep the buttons from overlapping each other, and compact
+	 * rows leave as much height as possible to the queue list above. */
 	auto *buttonsGrid = new QGridLayout();
 	buttonsGrid->setContentsMargins(0, 0, 0, 0);
 	buttonsGrid->setHorizontalSpacing(MixishTheme::Space1);
@@ -218,7 +325,7 @@ MixishPlaylistPanel::MixishPlaylistPanel(MixishSwitcher *switcher_, QWidget *par
 						const QString &name, bool primary, bool checkable) {
 		auto *button = new QPushButton(text, this);
 		button->setObjectName(name);
-		button->setFixedHeight(MixishTheme::ControlHeight);
+		button->setFixedHeight(MixishTheme::CompactHeight);
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setCheckable(checkable);
 		button->setMinimumWidth(0);
@@ -272,6 +379,14 @@ MixishPlaylistPanel::MixishPlaylistPanel(MixishSwitcher *switcher_, QWidget *par
 	connect(addUrlButton, &QPushButton::clicked, this, &MixishPlaylistPanel::AddUrl);
 	connect(editButton, &QPushButton::clicked, this, &MixishPlaylistPanel::EditItem);
 	connect(removeButton, &QPushButton::clicked, this, &MixishPlaylistPanel::RemoveItems);
+	connect(clearButton, &QPushButton::clicked, this, &MixishPlaylistPanel::ClearQueue);
+	/* A drop only reports the new order; the controller owns it and the
+	 * list is rebuilt from the controller by the usual refresh. */
+	connect(list, &MixishQueueList::OrderChanged, this, [this](const QVector<int> &order) {
+		if (controller)
+			controller->ReorderItems(order);
+		Refresh();
+	});
 	connect(playOutButton, &QPushButton::clicked, this, &MixishPlaylistPanel::PlayOut);
 	connect(list, &QListWidget::itemDoubleClicked, this, &MixishPlaylistPanel::PlaySelected);
 	connect(list, &QListWidget::itemSelectionChanged, this, &MixishPlaylistPanel::UpdateButtons);
@@ -373,6 +488,32 @@ void MixishPlaylistPanel::RefreshList()
 	}
 
 	const int current = controller->CurrentIndex();
+
+	/* The item that will play next follows the same rule as the controller
+	 * (available items only, wrapping when Loop is on). */
+	int nextIndex = -1;
+	if (!items.isEmpty()) {
+		const int start = current < 0 ? 0 : current + 1;
+		auto usable = [](const MixishPlaylistItem &entry) {
+			return entry.enabled && !entry.missing &&
+			       (PathIsRemote(entry.path) || QFileInfo::exists(entry.path));
+		};
+		for (int i = start; i < items.size(); ++i) {
+			if (usable(items[i])) {
+				nextIndex = i;
+				break;
+			}
+		}
+		if (nextIndex < 0 && controller->Looping()) {
+			for (int i = 0; i < start; ++i) {
+				if (usable(items[i])) {
+					nextIndex = i;
+					break;
+				}
+			}
+		}
+	}
+
 	for (int i = 0; i < items.size(); ++i) {
 		const MixishPlaylistItem &entry = items[i];
 		const bool available =
@@ -381,12 +522,18 @@ void MixishPlaylistPanel::RefreshList()
 		QString text = ItemLabel(entry);
 		if (i == current)
 			text.prepend(QStringLiteral("▶  "));
+		else if (i == nextIndex)
+			text.prepend(QStringLiteral("▷  "));
 
 		QString durationText = FormatDuration(entry.duration);
 		if (entry.stream)
 			durationText = entry.streamError ? tr("ERROR") : tr("LIVE");
 
 		text += QStringLiteral("   ·   ") + durationText;
+		if (i == current)
+			text += QStringLiteral("   ·   ") + tr("PLAYING");
+		else if (i == nextIndex)
+			text += QStringLiteral("   ·   ") + tr("NEXT");
 		if (!available)
 			text += tr(" (missing)");
 
@@ -458,6 +605,8 @@ void MixishPlaylistPanel::UpdateButtons()
 		editButton->setEnabled(hasController && hasSelection);
 	if (removeButton)
 		removeButton->setEnabled(hasController && hasSelection);
+	if (clearButton)
+		clearButton->setEnabled(hasController && itemCount > 0);
 	if (playOutButton)
 		playOutButton->setEnabled(hasController);
 
@@ -627,6 +776,22 @@ void MixishPlaylistPanel::RemoveItems()
 	Refresh();
 }
 
+void MixishPlaylistPanel::ClearQueue()
+{
+	if (!controller || controller->Items().isEmpty())
+		return;
+
+	const auto answer = QMessageBox::question(
+		this, tr("Clear Playlist"),
+		tr("Remove all %1 items from this playlist?").arg(controller->Items().size()),
+		QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+	if (answer != QMessageBox::Yes)
+		return;
+
+	controller->ClearItems();
+	Refresh();
+}
+
 void MixishPlaylistPanel::MoveSelected(int delta)
 {
 	if (!controller || !list)
@@ -789,6 +954,9 @@ MixishPlaylistWindow::MixishPlaylistWindow(MixishSwitcher *switcher_, obs_data_t
 	availableList = new QListWidget(this);
 	availableList->setObjectName(QStringLiteral("mixishPlaylistWindowAvailable"));
 	availableList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+	availableList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	availableList->setTextElideMode(Qt::ElideRight);
+	availableList->setWordWrap(false);
 	availableColumn->addWidget(availableList, 1);
 	middle->addLayout(availableColumn, 1);
 
@@ -823,9 +991,10 @@ MixishPlaylistWindow::MixishPlaylistWindow(MixishSwitcher *switcher_, obs_data_t
 	auto *queueRow = new QHBoxLayout();
 	queueRow->setSpacing(MixishTheme::Space1);
 
-	queueList = new QListWidget(this);
+	queueList = new MixishQueueList(this);
 	queueList->setObjectName(QStringLiteral("mixishPlaylistWindowQueue"));
 	queueList->setSelectionMode(QAbstractItemView::SingleSelection);
+	queueList->setToolTip(tr("Drag items to reorder the queue"));
 	queueRow->addWidget(queueList, 1);
 
 	auto *orderColumn = new QVBoxLayout();
@@ -913,6 +1082,31 @@ MixishPlaylistWindow::MixishPlaylistWindow(MixishSwitcher *switcher_, obs_data_t
 		if (!item)
 			return;
 		PlayIndex(item->data(Qt::UserRole).toInt(), true);
+	});
+	connect(queueList, &MixishQueueList::OrderChanged, this, [this](const QVector<int> &order) {
+		QVector<Entry> &queue = ActiveQueue();
+		if (order.size() != queue.size() || queue.isEmpty())
+			return;
+
+		QVector<bool> seen(order.size(), false);
+		for (int index : order) {
+			if (index < 0 || index >= queue.size() || seen[index])
+				return;
+			seen[index] = true;
+		}
+
+		QVector<Entry> reordered;
+		reordered.reserve(queue.size());
+		for (int index : order)
+			reordered.push_back(queue[index]);
+		queue = reordered;
+
+		if (current >= 0 && current < queue.size())
+			current = order.indexOf(current);
+
+		RefreshQueue();
+		UpdateButtons();
+		Save();
 	});
 	connect(queueList, &QListWidget::itemSelectionChanged, this,
 		&MixishPlaylistWindow::UpdateButtons);
@@ -1114,6 +1308,16 @@ void MixishPlaylistWindow::RefreshQueue()
 	queueList->clear();
 
 	const QVector<Entry> &entries = ActiveQueue();
+	const bool looping = loopCheck && loopCheck->isChecked();
+	int nextIndex = -1;
+	if (!entries.isEmpty()) {
+		const int start = current < 0 ? 0 : current + 1;
+		if (start < entries.size())
+			nextIndex = start;
+		else if (looping)
+			nextIndex = 0;
+	}
+
 	for (int i = 0; i < entries.size(); ++i) {
 		const Entry &entry = entries[i];
 		OBSSourceAutoRelease source = obs_get_source_by_uuid(entry.uuid.toUtf8().constData());
@@ -1124,6 +1328,12 @@ void MixishPlaylistWindow::RefreshQueue()
 		QString text = label;
 		if (i == current)
 			text.prepend(QStringLiteral("▶  "));
+		else if (i == nextIndex)
+			text.prepend(QStringLiteral("▷  "));
+		if (i == current)
+			text += QStringLiteral("   ·   ") + tr("PLAYING");
+		else if (i == nextIndex)
+			text += QStringLiteral("   ·   ") + tr("NEXT");
 
 		auto *item = new QListWidgetItem(text, queueList);
 		item->setData(Qt::UserRole, i);

@@ -202,6 +202,11 @@ void OBSBasic::TimedCheckForUpdates()
 
 void OBSBasic::CheckForUpdates(bool manualUpdate)
 {
+	/* Also covers the manual menu item and the settings dialog's forced
+	 * check: Mixish must never fetch or offer an OBS Studio update. */
+	if (App()->IsUpdaterDisabled())
+		return;
+
 #if _WIN32
 	ui->actionCheckForUpdates->setEnabled(false);
 	ui->actionRepair->setEnabled(false);

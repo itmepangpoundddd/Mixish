@@ -24,6 +24,7 @@
 #include <QVector>
 
 class MixishPlaylistManager;
+class QTimer;
 
 struct MixishPlaylistItem {
 	QString path;
@@ -38,12 +39,17 @@ struct MixishPlaylistItem {
 	bool streamError = false;
 };
 
-/* One Mixish playlist backed by a native OBS media source.
+/* One Mixish playlist backed by two native OBS media sources.
  *
- * Stage 1 owns one media source per playlist. Switching items updates that
- * source's local_file and restarts it; the queue is kept in a single
- * controller so a second preloaded media source can be added for gapless v2
- * without changing the public behavior. */
+ * Gapless v2 keeps two media sources (A and B) in the playlist's hidden
+ * scene. The active one is shown and audible, the idle one is hidden,
+ * muted and preloaded with the next item while the current item plays.
+ * At the end of an item the roles are swapped in one step: visibility and
+ * mute change together and the preloaded source is resumed from the frame
+ * it was parked on, so the decoder is already warm.
+ *
+ * Explicit switches (play, previous, next, restart) keep using the active
+ * source directly; preloading is only used for automatic advance. */
 class MixishPlaylistController : public QObject {
 	Q_OBJECT
 
@@ -61,13 +67,16 @@ public:
 	bool Looping() const { return looping; }
 	bool AutoFirst() const { return autoFirst; }
 	obs_source_t *MediaSource() const { return media.Get(); }
+	obs_source_t *SecondarySource() const { return mediaB.Get(); }
+	bool OwnsSource(obs_source_t *source) const;
 	OBSScene Scene() const;
 	QString SceneName() const;
 	QString MediaSourceName() const;
 	QString NextUpName() const;
 	double LastGapMs() const { return lastGapMs; }
 
-	void SetScene(OBSScene scene, obs_source_t *mediaSource);
+	void SetScene(OBSScene scene, obs_source_t *mediaSource,
+		      obs_source_t *secondSource = nullptr);
 	void PlayIndex(int index, bool autoPlay = true);
 	void PlayNext();
 	void PlayPrevious();
@@ -80,6 +89,12 @@ public:
 	void AddItems(const QVector<MixishPlaylistItem> &newItems);
 	void RemoveItems(const QVector<int> &indexes);
 	void MoveItem(int from, int to);
+	/* Drag & drop reorder. order[i] is the old index of the item that ends
+	 * up at position i; anything that is not a full permutation is ignored,
+	 * so a bad drop cannot duplicate or drop an item. The item that is on
+	 * air keeps playing and the current index follows it. */
+	void ReorderItems(const QVector<int> &order);
+	void ClearItems();
 	void ReplaceItem(int index, const MixishPlaylistItem &item);
 	void SetItemDuration(int index, double seconds);
 	void SetMissing(int index, bool missing);
@@ -99,7 +114,20 @@ signals:
 private:
 	friend class MixishPlaylistManager;
 
+	obs_source_t *ActiveSource() const;
+	obs_source_t *IdleSource() const;
+	obs_sceneitem_t *FindItem(obs_source_t *source) const;
+	void SetSourceVisible(obs_source_t *source, bool visible);
+	void SetSourceAudible(obs_source_t *source, bool audible);
+	void ApplySourceSettings(obs_source_t *source, const MixishPlaylistItem &item);
+	void SchedulePreload();
+	void CancelPreload();
+	void StartPreload();
+	bool SwapFromPreload();
+	int NextPreloadIndex() const;
+
 	void ConnectMedia();
+	void DetachSignals();
 	void DisconnectMedia();
 	void ApplyPlaybackSettings();
 	void HandleEnded();
@@ -118,7 +146,16 @@ private:
 	QVector<MixishPlaylistItem> items;
 	OBSSource sceneSource;
 	OBSSource media;
+	OBSSource mediaB;
 	signal_handler_t *mediaSignals = nullptr;
+	/* The signals above are attached to the active source only; the flag
+	 * says which one is on air. */
+	bool activeSecondary = false;
+	QTimer *preloadTimer = nullptr;
+	int preloadIndex = -1;
+	int preloadedIndex = -1;
+	int preloadToken = 0;
+	bool preloading = false;
 	int current = -1;
 	bool continuous = true;
 	bool looping = false;

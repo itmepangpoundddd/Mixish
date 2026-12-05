@@ -19,9 +19,12 @@
 #include "MixishRecordingSettings.hpp"
 #include "MixishStreamingSettings.hpp"
 #include "MixishSwitcher.hpp"
+#include "MixishPlaylistSelfTest.hpp"
+#include "MixishTitleSelfTest.hpp"
 #include "MixishTheme.hpp"
 #include "MixishInputTile.hpp"
 #include "MixishPlaylistManager.hpp"
+#include "MixishReplayController.hpp"
 #include "MixishMediaTransport.hpp"
 #include "MixishTopBar.hpp"
 #include "MixishTransitionPanel.hpp"
@@ -55,6 +58,7 @@
 #include "moc_MixishSwitcher.cpp"
 
 #include <algorithm>
+#include <vector>
 
 MixishSwitcher::MixishSwitcher(OBSBasic *main_) : QObject(main_), main(main_)
 {
@@ -67,6 +71,10 @@ MixishSwitcher::MixishSwitcher(OBSBasic *main_) : QObject(main_), main(main_)
 	overlayController = new MixishOverlayController(this, main);
 	connect(overlayController, &MixishOverlayController::ChannelsChanged, this,
 		&MixishSwitcher::OverlaysChanged);
+	/* Overlay ON/OFF changes what is on air, so AFV has to follow it in the
+	 * same UI turn instead of on the next Sync tick. */
+	connect(overlayController, &MixishOverlayController::ChannelsChanged, this,
+		&MixishSwitcher::ApplyAFV);
 
 	playlistManager = new MixishPlaylistManager(this, main);
 
@@ -125,6 +133,13 @@ void MixishSwitcher::FrontendEvent(enum obs_frontend_event event, void *data)
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 		QMetaObject::invokeMethod(self, &MixishSwitcher::InitializeAfterLoad,
 					  Qt::QueuedConnection);
+		/* Headless Title check used by tools/mixish_title. It does
+		 * nothing unless MIXISH_TITLE_SELFTEST names a report file. */
+		QTimer::singleShot(4000, self, [self]() { MixishTitleSelfTest::MaybeRun(self); });
+		/* Playlist queue check used by tools/mixish_playlist. It does
+		 * nothing unless MIXISH_PLAYLIST_SELFTEST names a report file. */
+		QTimer::singleShot(6000, self,
+				   [self]() { MixishPlaylistSelfTest::MaybeRun(self); });
 		break;
 
 	case OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN:
@@ -155,6 +170,15 @@ void MixishSwitcher::FrontendEvent(enum obs_frontend_event event, void *data)
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
 		QMetaObject::invokeMethod(self, &MixishSwitcher::OnSceneCollectionLoaded,
 					  Qt::QueuedConnection);
+		break;
+
+	case OBS_FRONTEND_EVENT_TRANSITION_STOPPED:
+	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
+		/* Audio follows the Program picture immediately, so a cut or a
+		 * finished fade mutes within one UI turn instead of waiting for
+		 * the 200 ms Sync tick. */
+		QMetaObject::invokeMethod(
+			self, [self]() { self->ApplyAFV(); }, Qt::QueuedConnection);
 		break;
 
 	default:
@@ -200,6 +224,12 @@ void MixishSwitcher::PrepareForSceneCollectionChange()
 
 	ReleaseMediaHolds();
 	UnhookSceneItemSignals();
+
+	/* Source objects are destroyed with the old collection; AFV state is
+	 * reloaded from each source's saved private settings. */
+	afvStates.clear();
+	afvOnAir.clear();
+	afvMutedUuids.clear();
 
 
 	if (playlistManager)
@@ -292,6 +322,10 @@ void MixishSwitcher::CreatePlaceholders()
 
 	inputBar->hide();
 
+	/* Instant replay owns the OBS replay buffer output and the last saved
+	 * file path; the bottom bar only shows its state. */
+	replayController = new MixishReplayController(this, main);
+
 	/* Bottom control bar: Overlay panel access and the audio mixer toggle.
 	 * The remaining switcher controls join this bar in a later step. */
 	bottomBar = new MixishBottomBar(this, main->ui->centralwidget);
@@ -363,6 +397,7 @@ void MixishSwitcher::Sync()
 		overlayController->Sync();
 
 	UpdateMediaActivity();
+	ApplyAFV();
 
 	if (!mixishMode)
 		return;
@@ -684,6 +719,7 @@ void MixishSwitcher::TriggerTransition(const QString &uuid)
 	main->SetCurrentTransition(uuid);
 	PrimeMediaForTransition(main->GetCurrentSceneSource());
 	main->TransitionClicked();
+	ApplyAFV();
 }
 
 void MixishSwitcher::CutPreviewToProgram()
@@ -711,6 +747,8 @@ void MixishSwitcher::CutToProgram(OBSScene scene)
 	} else {
 		main->SetCurrentScene(source, true);
 	}
+
+	ApplyAFV();
 }
 
 void MixishSwitcher::ToggleFadeToBlack()
@@ -731,6 +769,7 @@ void MixishSwitcher::ToggleFadeToBlack()
 	}
 
 	main->TransitionToScene(main->GetCurrentSceneSource(), false, true, main->GetTransitionDuration(), true);
+	ApplyAFV();
 }
 
 void MixishSwitcher::AddTransition()
@@ -758,6 +797,7 @@ void MixishSwitcher::SetTBarPosition(int value)
 	}
 
 	main->TBarChanged(value);
+	ApplyAFV();
 }
 
 void MixishSwitcher::ReleaseTBar()
@@ -1022,6 +1062,258 @@ void MixishSwitcher::RefreshSceneTiles()
 		inputBar->Rebuild();
 }
 
+/* ------------------------------------------------------------ Audio Follow
+ * Video */
+
+bool MixishAFVCollectAll(void *param, obs_source_t *source)
+{
+	auto *sources = static_cast<std::vector<obs_source_t *> *>(param);
+	if (source)
+		sources->push_back(source);
+	return true;
+}
+
+struct MixishAFVSceneScan {
+	QSet<obs_source_t *> *onAir = nullptr;
+	int depth = 0;
+};
+
+void MixishAFVCollectScene(obs_scene_t *scene, MixishAFVSceneScan *scan);
+
+bool MixishAFVCollectItem(obs_scene_t *, obs_sceneitem_t *item, void *param)
+{
+	auto *scan = static_cast<MixishAFVSceneScan *>(param);
+	obs_source_t *source = item ? obs_sceneitem_get_source(item) : nullptr;
+	if (!source || scan->depth > 32)
+		return true;
+
+	scan->onAir->insert(source);
+
+	if (obs_sceneitem_is_group(item)) {
+		if (obs_scene_t *group = obs_group_from_source(source))
+			MixishAFVCollectScene(group, scan);
+		return true;
+	}
+
+	if (obs_scene_t *nested = obs_scene_from_source(source))
+		MixishAFVCollectScene(nested, scan);
+
+	return true;
+}
+
+void MixishAFVCollectScene(obs_scene_t *scene, MixishAFVSceneScan *scan)
+{
+	if (!scene || !scan)
+		return;
+
+	++scan->depth;
+	obs_scene_enum_items(scene, MixishAFVCollectItem, scan);
+	--scan->depth;
+}
+
+/* Adds every source rendered by the given scene source: the scene itself, its
+ * groups, its nested scenes and their items. */
+void MixishAFVCollectSource(obs_source_t *source, QSet<obs_source_t *> &onAir)
+{
+	if (!source || obs_source_removed(source))
+		return;
+
+	obs_scene_t *scene = obs_group_or_scene_from_source(source);
+	if (!scene)
+		return;
+
+	onAir.insert(source);
+
+	MixishAFVSceneScan scan;
+	scan.onAir = &onAir;
+	MixishAFVCollectScene(scene, &scan);
+}
+
+bool MixishSwitcher::IsAFVEnabled(obs_source_t *source)
+{
+	if (!source || obs_source_removed(source))
+		return false;
+
+	OBSDataAutoRelease data = obs_source_get_private_settings(source);
+	if (!data)
+		return false;
+
+	return obs_data_get_bool(data, "mixish_afv");
+}
+
+bool MixishSwitcher::IsAFVMuted(obs_source_t *source) const
+{
+	return source && IsAFVEnabled(source) && !afvOnAir.contains(source);
+}
+
+/* The effective mute is userMuted OR "not on air". The two are kept in
+ * separate places so an AFV mute never overwrites the user's choice. */
+void MixishSwitcher::LoadAFVState(obs_source_t *source, AFVState &state)
+{
+	state.loaded = true;
+	state.lastApplied = obs_source_muted(source);
+
+	OBSDataAutoRelease data = obs_source_get_private_settings(source);
+	if (data && obs_data_has_user_value(data, "mixish_user_muted"))
+		state.userMuted = obs_data_get_bool(data, "mixish_user_muted");
+	else
+		state.userMuted = state.lastApplied;
+}
+
+void MixishSwitcher::SaveAFVUserMuted(obs_source_t *source, bool muted)
+{
+	OBSDataAutoRelease data = obs_source_get_private_settings(source);
+	if (data)
+		obs_data_set_bool(data, "mixish_user_muted", muted);
+}
+
+void MixishSwitcher::ApplyAFV()
+{
+	if (!main || main->isClosing() || shuttingDown || collectionClearing)
+		return;
+
+	std::vector<obs_source_t *> sources;
+	obs_enum_sources(MixishAFVCollectAll, &sources);
+
+	bool anyEnabled = false;
+	for (obs_source_t *source : sources) {
+		if (IsAFVEnabled(source)) {
+			anyEnabled = true;
+			break;
+		}
+	}
+	if (!anyEnabled) {
+		afvOnAir.clear();
+		if (!afvMutedUuids.isEmpty()) {
+			afvMutedUuids.clear();
+			emit AFVChanged();
+		}
+		return;
+	}
+
+	/* Program, both transition children while a transition runs, and every
+	 * overlay stage that is on air. Keeping the outgoing side of a running
+	 * transition in the set is what delays the AFV mute until the fade has
+	 * finished, so the transition never cuts the audio early. */
+	QSet<obs_source_t *> onAir;
+	MixishAFVCollectSource(main->GetProgramSource(), onAir);
+
+	OBSSourceAutoRelease transition = obs_get_output_source(0);
+	if (transition && obs_transition_is_active(transition)) {
+		for (enum obs_transition_target target : {OBS_TRANSITION_SOURCE_A,
+							 OBS_TRANSITION_SOURCE_B}) {
+			OBSSourceAutoRelease side = obs_transition_get_source(transition, target);
+			MixishAFVCollectSource(side.Get(), onAir);
+		}
+	}
+
+	if (overlayController) {
+		for (int i = 0; i < overlayController->ChannelCount(); ++i) {
+			if (!overlayController->IsOnAir(i))
+				continue;
+			OBSSource stage = obs_scene_get_source(overlayController->StageScene(i));
+			MixishAFVCollectSource(stage.Get(), onAir);
+		}
+	}
+
+	afvOnAir = onAir;
+	QSet<QString> mutedNow;
+
+	for (obs_source_t *source : sources) {
+		if (!IsAFVEnabled(source))
+			continue;
+
+		const QString key = QString::fromUtf8(obs_source_get_uuid(source));
+		AFVState state = afvStates.value(key);
+		if (!state.loaded)
+			LoadAFVState(source, state);
+
+		const bool actual = obs_source_muted(source);
+		if (!applyingAFV && actual != state.lastApplied) {
+			/* The mute changed outside AFV (mixer button, OBS's
+			 * own mixer): remember it as the user's choice. */
+			state.userMuted = actual;
+			SaveAFVUserMuted(source, actual);
+			blog(LOG_INFO, "Mixish: AFV input '%s' user mute %s",
+			     obs_source_get_name(source), actual ? "on" : "off");
+		}
+
+		const bool offAir = !onAir.contains(source);
+		if (offAir)
+			mutedNow.insert(key);
+
+		const bool desired = state.userMuted || offAir;
+		if (actual != desired) {
+			applyingAFV = true;
+			obs_source_set_muted(source, desired);
+			applyingAFV = false;
+			blog(LOG_DEBUG, "Mixish: AFV %s input '%s'",
+			     desired ? "muting" : "unmuting", obs_source_get_name(source));
+		}
+
+		state.lastApplied = desired;
+		state.loaded = true;
+		afvStates.insert(key, state);
+	}
+
+	/* Only the on/off-air set is worth a repaint; the actual mute writes
+	 * happen every tick but rarely change anything. */
+	if (mutedNow != afvMutedUuids) {
+		afvMutedUuids = mutedNow;
+		emit AFVChanged();
+	}
+}
+
+void MixishSwitcher::SetAFVEnabled(obs_source_t *source, bool enabled)
+{
+	if (!source || obs_source_removed(source))
+		return;
+
+	OBSDataAutoRelease data = obs_source_get_private_settings(source);
+	if (!data)
+		return;
+
+	const bool already = obs_data_get_bool(data, "mixish_afv");
+	if (already == enabled) {
+		ApplyAFV();
+		emit AFVChanged();
+		return;
+	}
+
+	const QString key = QString::fromUtf8(obs_source_get_uuid(source));
+	AFVState state = afvStates.value(key);
+	if (!state.loaded)
+		LoadAFVState(source, state);
+
+	if (enabled) {
+		/* Freeze the current mute as the user's preference; AFV will
+		 * take over the actual mute from here on. */
+		state.userMuted = obs_source_muted(source);
+		obs_data_set_bool(data, "mixish_user_muted", state.userMuted);
+		blog(LOG_INFO, "Mixish: AFV enabled for input '%s' (user mute %s)",
+		     obs_source_get_name(source), state.userMuted ? "on" : "off");
+	} else {
+		applyingAFV = true;
+		if (obs_source_muted(source) != state.userMuted)
+			obs_source_set_muted(source, state.userMuted);
+		applyingAFV = false;
+		state.lastApplied = state.userMuted;
+		blog(LOG_INFO, "Mixish: AFV disabled for input '%s'",
+		     obs_source_get_name(source));
+	}
+
+	obs_data_set_bool(data, "mixish_afv", enabled);
+	state.loaded = true;
+	afvStates.insert(key, state);
+
+	ApplyAFV();
+
+	if (main)
+		main->SaveProject();
+
+	emit AFVChanged();
+}
+
 static OBSSource MixishPrimaryInputSource(OBSScene scene)
 {
 	if (!scene)
@@ -1073,7 +1365,7 @@ void MixishSwitcher::OpenInputProperties(OBSScene scene, int number)
 		inputProperties = nullptr;
 	}
 
-	auto *dialog = new MixishInputProperties(main, main, scene, source, number);
+	auto *dialog = new MixishInputProperties(main, main, this, scene, source, number);
 	dialog->setAttribute(Qt::WA_DeleteOnClose, true);
 	inputProperties = dialog;
 	dialog->show();

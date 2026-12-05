@@ -51,6 +51,7 @@ private:
 	void HideObsOnlyControls();
 	void RemoveUnsupportedTypeItems();
 	void AddPlaylistTypeItem();
+	void AddTitleTypeItem();
 	void BuildRecentTypesRow();
 	void BuildMediaPanel();
 	void BuildTypeInfoPanel();
@@ -66,6 +67,7 @@ private:
 	void AddRecentType(const QString &type);
 	void AddRecentMedia(const QString &path);
 	void CreatePlaylistInput();
+	void CreateTitleInput();
 
 	QString SelectedTypeId() const;
 	bool IsMediaType(const QString &type) const;

@@ -19,26 +19,38 @@
 #include "MixishSwitcher.hpp"
 #include "MixishTheme.hpp"
 
-#include <utility/ThumbnailView.hpp>
+#include <utility/ScreenshotObj.hpp>
 #include <widgets/OBSBasic.hpp>
 
 #include <QFont>
 #include <QContextMenuEvent>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QImage>
 #include <QLabel>
 #include <QMouseEvent>
-#include <QPainter>
 #include <QPalette>
 #include <QPixmap>
 #include <QPushButton>
 #include <QSizePolicy>
 #include <QStyle>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include "moc_MixishInputTile.cpp"
 
 #include <algorithm>
+
+/* Live thumbnails: 30 fps for the tile that is on Preview/Program, 20 fps for
+ * the rest. Each tile only ever has one screenshot in flight, so a slow source
+ * drops frames instead of queueing work up. */
+static constexpr int kThumbIntervalActive = 33;
+static constexpr int kThumbIntervalIdle = 50;
+/* One screenshot needs three graphics ticks (render, download, copy). Keeping
+ * a second one in flight lets the next render start while the previous frame is
+ * still being read back, so a tile moves at the graphics rate instead of one
+ * frame per three ticks. */
+static constexpr int kMaxShotsInFlight = 2;
 
 static const QVector<QColor> &ScenePalette()
 {
@@ -194,10 +206,12 @@ MixishInputTile::MixishInputTile(MixishSwitcher *switcher_, OBSScene scene_, int
 	OBSSource source = obs_scene_get_source(scene_);
 	weakScene = OBSGetWeakRef(source);
 	if (source) {
-		thumbnailView = App()->thumbnails()->createView(this, source);
-		connect(thumbnailView, &ThumbnailView::updated, this, &MixishInputTile::UpdateThumbnail);
-		UpdateThumbnail(thumbnailView->getPixmap());
-		thumbnailView->requestUpdate();
+		liveTimer = new QTimer(this);
+		liveTimer->setTimerType(Qt::CoarseTimer);
+		liveTimer->setInterval(kThumbIntervalIdle);
+		connect(liveTimer, &QTimer::timeout, this, &MixishInputTile::OnLiveTick);
+		liveTimer->start();
+		QTimer::singleShot(0, this, &MixishInputTile::OnLiveTick);
 	}
 
 	connect(cutButton, &QPushButton::clicked, this, [this]() {
@@ -327,6 +341,9 @@ void MixishInputTile::ApplyState()
 
 	MixishTheme::SetState(this, state.toUtf8().constData());
 
+	if (liveTimer)
+		liveTimer->setInterval(isPreview || isProgram ? kThumbIntervalActive : kThumbIntervalIdle);
+
 	if (previewBadge)
 		previewBadge->setVisible(isPreview);
 	if (programBadge)
@@ -335,41 +352,59 @@ void MixishInputTile::ApplyState()
 
 void MixishInputTile::RequestThumbnail()
 {
-	if (thumbnailView)
-		thumbnailView->requestUpdate();
+	OnLiveTick();
 }
 
-void MixishInputTile::UpdateThumbnail(const QPixmap &pixmap)
+void MixishInputTile::OnLiveTick()
 {
-	if (!thumbnailLabel || pixmap.isNull())
+	if (shotsInFlight >= kMaxShotsInFlight || !thumbnailLabel)
+		return;
+
+	/* Hidden tiles (collapsed panel, minimized window, other tab) cost
+	 * nothing: the timer keeps running but no frame is rendered. */
+	if (!isVisible() || !isVisibleTo(window()))
+		return;
+
+	OBSScene currentScene = Scene();
+	OBSSource source = currentScene ? obs_scene_get_source(currentScene) : nullptr;
+	if (!source)
+		return;
+
+	if (!obs_source_get_width(source) || !obs_source_get_height(source))
 		return;
 
 	const QSize target = thumbnailLabel->size();
 	if (target.isEmpty())
 		return;
 
-	QPixmap scaled = pixmap.scaled(target, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+	/* OBS's own screenshot path: render, then stage and copy over the next
+	 * graphics ticks. Asking for exactly the label size means no scaling
+	 * work on the GUI thread once the frame arrives. */
+	ScreenshotObj::Options options;
+	options.outputToFile = false;
+	options.size = target;
 
-	/* Draw a checkerboard behind the thumbnail so transparent inputs
-	 * (images with alpha, text) are distinguishable from black. */
-	QPixmap canvas(target);
-	canvas.fill(QColor(0x18, 0x18, 0x18));
+	auto *shot = new ScreenshotObj(source, options);
+	++shotsInFlight;
+	connect(shot, &ScreenshotObj::imageReady, this, &MixishInputTile::UpdateThumbnail);
+	connect(shot, &QObject::destroyed, this, [this]() {
+		if (shotsInFlight > 0)
+			--shotsInFlight;
+	});
+}
 
-	QPainter painter(&canvas);
-	const int cell = 8;
-	for (int y = 0; y < target.height(); y += cell) {
-		for (int x = 0; x < target.width(); x += cell) {
-			if (((x / cell) + (y / cell)) % 2 == 0)
-				continue;
-			painter.fillRect(x, y, cell, cell, QColor(0x26, 0x26, 0x26));
-		}
+void MixishInputTile::UpdateThumbnail(const QImage &image)
+{
+	if (!thumbnailLabel || image.isNull())
+		return;
+
+	if (image.size() == thumbnailLabel->size()) {
+		thumbnailLabel->setPixmap(QPixmap::fromImage(image));
+		return;
 	}
 
-	painter.drawPixmap((target.width() - scaled.width()) / 2,
-			   (target.height() - scaled.height()) / 2, scaled);
-	painter.end();
-
-	thumbnailLabel->setPixmap(canvas);
+	thumbnailLabel->setPixmap(QPixmap::fromImage(
+		image.scaled(thumbnailLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation)));
 }
 
 void MixishInputTile::RefreshOverlayButtons()

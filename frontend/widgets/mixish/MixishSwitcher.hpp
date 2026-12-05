@@ -29,6 +29,7 @@
 #include "MixishTopBar.hpp"
 #include "MixishTransitionPanel.hpp"
 
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
@@ -37,6 +38,7 @@
 
 class MixishPlaylistController;
 class MixishPlaylistManager;
+class MixishReplayController;
 class OBSBasic;
 class QAction;
 class QActionGroup;
@@ -108,8 +110,24 @@ public:
 	MixishInputBar *GetInputBar() const { return inputBar; }
 	MixishPlaylistManager *GetPlaylistManager() const;
 
+	/* Instant replay on OBS's replay buffer output. */
+	MixishReplayController *GetReplay() const { return replayController; }
+
+	/* Audio Follow Video.
+	 *
+	 * AFV is a per-input mute automation: while it is on, the input is
+	 * audible only while it is on air (Program, a running transition or an
+	 * active overlay). The user's own mute is kept apart from the AFV mute
+	 * so toggling AFV never loses it. Both live in the source's private
+	 * settings and survive restarts with the scene collection. */
+	static bool IsAFVEnabled(obs_source_t *source);
+	bool IsAFVMuted(obs_source_t *source) const;
+	void SetAFVEnabled(obs_source_t *source, bool enabled);
+	void ApplyAFV();
+
 signals:
 	void OverlaysChanged();
+	void AFVChanged();
 
 private slots:
 	void InitializeAfterLoad();
@@ -153,6 +171,20 @@ private:
 	void PrimeMediaForTransition(OBSSource destination);
 	void MarkUserPlayback(obs_source_t *source);
 	void ReleaseMediaHolds();
+
+	struct AFVState {
+		bool userMuted = false;
+		bool lastApplied = false;
+		bool loaded = false;
+	};
+
+	void LoadAFVState(obs_source_t *source, AFVState &state);
+	void SaveAFVUserMuted(obs_source_t *source, bool muted);
+
+	QHash<QString, AFVState> afvStates;
+	QSet<obs_source_t *> afvOnAir;
+	QSet<QString> afvMutedUuids;
+	bool applyingAFV = false;
 
 	struct MediaHold {
 		OBSWeakSource source;
@@ -199,6 +231,7 @@ private:
 	QPointer<MixishOverlayController> overlayController;
 	QPointer<MixishOverlayPanel> overlayPanel;
 	QPointer<MixishPlaylistManager> playlistManager;
+	MixishReplayController *replayController = nullptr;
 	QPointer<MixishTransitionPanel> transitionPanel;
 	QPointer<MixishInputBar> inputBar;
 	QPointer<MixishInputProperties> inputProperties;

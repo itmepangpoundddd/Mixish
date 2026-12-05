@@ -31,6 +31,16 @@
 
 namespace {
 
+/* Gapless preload: start decoding the next item this long before the
+ * current one ends. Clips shorter than twice this are not preloaded. */
+constexpr double kPreloadSeconds = 0.8;
+constexpr double kPreloadMinDuration = kPreloadSeconds * 2.0;
+/* Resuming a paused decoder costs about one frame of media-thread latency,
+ * so the preloaded source is set playing this long before the boundary
+ * while it is still hidden and muted. The swap then only changes
+ * visibility and mute, which is what makes the handoff instant. */
+constexpr double kPreRollSeconds = 0.04;
+
 bool PathIsRemote(const QString &path)
 {
 	return path.contains(QStringLiteral("://"));
@@ -66,6 +76,9 @@ MixishPlaylistController::MixishPlaylistController(MixishPlaylistManager *manage
 	  mediaUuid(mediaUuid_),
 	  items(items_)
 {
+	preloadTimer = new QTimer(this);
+	preloadTimer->setSingleShot(true);
+	connect(preloadTimer, &QTimer::timeout, this, &MixishPlaylistController::StartPreload);
 }
 
 MixishPlaylistController::~MixishPlaylistController()
@@ -75,7 +88,52 @@ MixishPlaylistController::~MixishPlaylistController()
 
 QString MixishPlaylistController::MediaSourceName() const
 {
-	return media ? QString::fromUtf8(obs_source_get_name(media.Get())) : QString();
+	obs_source_t *active = ActiveSource();
+	return active ? QString::fromUtf8(obs_source_get_name(active)) : QString();
+}
+
+obs_source_t *MixishPlaylistController::ActiveSource() const
+{
+	if (activeSecondary && mediaB)
+		return mediaB.Get();
+	return media.Get();
+}
+
+obs_source_t *MixishPlaylistController::IdleSource() const
+{
+	if (!mediaB)
+		return nullptr;
+	return activeSecondary ? media.Get() : mediaB.Get();
+}
+
+bool MixishPlaylistController::OwnsSource(obs_source_t *source) const
+{
+	return source && (source == media.Get() || source == mediaB.Get());
+}
+
+obs_sceneitem_t *MixishPlaylistController::FindItem(obs_source_t *source) const
+{
+	OBSScene sceneRef = Scene();
+	if (!sceneRef || !source)
+		return nullptr;
+
+	const char *name = obs_source_get_name(source);
+	if (!name || !*name)
+		return nullptr;
+	return obs_scene_find_source(sceneRef, name);
+}
+
+void MixishPlaylistController::SetSourceVisible(obs_source_t *source, bool visible)
+{
+	obs_sceneitem_t *item = FindItem(source);
+	if (item)
+		obs_sceneitem_set_visible(item, visible);
+}
+
+void MixishPlaylistController::SetSourceAudible(obs_source_t *source, bool audible)
+{
+	if (source)
+		obs_source_set_muted(source, !audible);
 }
 
 OBSScene MixishPlaylistController::Scene() const
@@ -102,12 +160,23 @@ QString MixishPlaylistController::NextUpName() const
 	return ItemLabel(items[next]);
 }
 
-void MixishPlaylistController::SetScene(OBSScene scene, obs_source_t *mediaSource)
+void MixishPlaylistController::SetScene(OBSScene scene, obs_source_t *mediaSource,
+					obs_source_t *secondSource)
 {
 	DisconnectMedia();
 
 	sceneSource = scene ? OBSSource(obs_scene_get_source(scene)) : OBSSource();
 	media = OBSSource(mediaSource);
+	mediaB = OBSSource(secondSource);
+	activeSecondary = false;
+
+	/* A starts as the playing source, B waits hidden and muted. */
+	if (mediaB && media) {
+		SetSourceVisible(media.Get(), true);
+		SetSourceAudible(media.Get(), true);
+		SetSourceVisible(mediaB.Get(), false);
+		SetSourceAudible(mediaB.Get(), false);
+	}
 
 	ConnectMedia();
 	emit Changed();
@@ -115,10 +184,11 @@ void MixishPlaylistController::SetScene(OBSScene scene, obs_source_t *mediaSourc
 
 void MixishPlaylistController::ConnectMedia()
 {
-	if (!media || mediaSignals)
+	obs_source_t *active = ActiveSource();
+	if (!active || mediaSignals)
 		return;
 
-	mediaSignals = obs_source_get_signal_handler(media.Get());
+	mediaSignals = obs_source_get_signal_handler(active);
 	if (!mediaSignals)
 		return;
 
@@ -126,19 +196,29 @@ void MixishPlaylistController::ConnectMedia()
 	signal_handler_connect(mediaSignals, "media_started", OnMediaStarted, this);
 }
 
-void MixishPlaylistController::DisconnectMedia()
+void MixishPlaylistController::DetachSignals()
 {
-	if (playlistVisible && media) {
-		obs_source_dec_showing(media.Get());
-		playlistVisible = false;
-	}
-
 	if (!mediaSignals)
 		return;
 
 	signal_handler_disconnect(mediaSignals, "media_ended", OnMediaEnded, this);
 	signal_handler_disconnect(mediaSignals, "media_started", OnMediaStarted, this);
 	mediaSignals = nullptr;
+}
+
+void MixishPlaylistController::DisconnectMedia()
+{
+	CancelPreload();
+
+	if (playlistVisible) {
+		if (media)
+			obs_source_dec_showing(media.Get());
+		if (mediaB)
+			obs_source_dec_showing(mediaB.Get());
+		playlistVisible = false;
+	}
+
+	DetachSignals();
 }
 
 void MixishPlaylistController::SetPlaylistVisible(bool visible)
@@ -158,8 +238,15 @@ void MixishPlaylistController::SetPlaylistVisible(bool visible)
 		 * native media source would not restart there. Holding our own
 		 * reference makes Preview and Program behave the same, and
 		 * starting explicitly avoids depending on OBS's activate
-		 * callback, which is not emitted for AUX_VIEW sources. */
+		 * callback, which is not emitted for AUX_VIEW sources. The idle
+		 * source needs the same reference: ffmpeg_source only restarts
+		 * a showing source, and preloading uses restart(). */
 		obs_source_inc_showing(media.Get());
+		if (mediaB) {
+			obs_source_inc_showing(mediaB.Get());
+			SetSourceVisible(mediaB.Get(), false);
+			SetSourceAudible(mediaB.Get(), false);
+		}
 
 		if (autoFirst) {
 			const int first = FirstValidIndex();
@@ -167,48 +254,65 @@ void MixishPlaylistController::SetPlaylistVisible(bool visible)
 				return;
 		}
 
-		obs_source_media_restart(media.Get());
+		obs_source_media_restart(ActiveSource());
+		SchedulePreload();
 	} else {
-		obs_source_dec_showing(media.Get());
-		obs_source_media_stop(media.Get());
+		CancelPreload();
+		if (media) {
+			obs_source_dec_showing(media.Get());
+			obs_source_media_stop(media.Get());
+		}
+		if (mediaB) {
+			obs_source_dec_showing(mediaB.Get());
+			obs_source_media_stop(mediaB.Get());
+			SetSourceAudible(mediaB.Get(), false);
+			SetSourceVisible(mediaB.Get(), false);
+		}
 	}
 }
 
 void MixishPlaylistController::ApplyPlaybackSettings()
 {
-	if (!media)
-		return;
+	/* restart_on_activate stays off for both playlist sources. OBS would
+	 * otherwise stop the hidden preloaded source when it is deactivated,
+	 * and restart it from frame zero when it is shown, which throws the
+	 * warm decoder away. SetPlaylistVisible() restarts explicitly. */
+	for (OBSSource *source : {&media, &mediaB}) {
+		if (!*source)
+			continue;
 
-	OBSDataAutoRelease settings = obs_source_get_settings(media.Get());
-	bool changed = false;
+		OBSDataAutoRelease settings = obs_source_get_settings(source->Get());
+		bool changed = false;
 
-	/* A playlist only runs while it is on air. When the scene leaves
-	 * Preview/Program the media source stops, and it restarts the current
-	 * item when the scene is shown again. */
-	if (!obs_data_get_bool(settings, "restart_on_activate")) {
-		obs_data_set_bool(settings, "restart_on_activate", true);
-		changed = true;
-	}
-	if (obs_data_get_bool(settings, "clear_on_media_end")) {
-		obs_data_set_bool(settings, "clear_on_media_end", false);
-		changed = true;
-	}
-	if (obs_data_get_bool(settings, "looping")) {
-		obs_data_set_bool(settings, "looping", false);
-		changed = true;
-	}
+		if (obs_data_get_bool(settings, "restart_on_activate")) {
+			obs_data_set_bool(settings, "restart_on_activate", false);
+			changed = true;
+		}
+		if (obs_data_get_bool(settings, "clear_on_media_end")) {
+			obs_data_set_bool(settings, "clear_on_media_end", false);
+			changed = true;
+		}
+		if (obs_data_get_bool(settings, "looping")) {
+			obs_data_set_bool(settings, "looping", false);
+			changed = true;
+		}
+		if (obs_data_get_bool(settings, "close_when_inactive")) {
+			obs_data_set_bool(settings, "close_when_inactive", false);
+			changed = true;
+		}
 
-	if (changed)
-		obs_source_update(media.Get(), settings);
+		if (changed)
+			obs_source_update(source->Get(), settings);
+	}
 }
 
 void MixishPlaylistController::StopIfHidden()
 {
-	if (!media)
-		return;
+	obs_source_t *active = ActiveSource();
+	if (active && !obs_source_showing(active))
+		obs_source_media_stop(active);
 
-	if (!obs_source_showing(media.Get()))
-		obs_source_media_stop(media.Get());
+	CancelPreload();
 }
 
 void MixishPlaylistController::OnMediaEnded(void *data, calldata_t *calldata)
@@ -239,7 +343,7 @@ void MixishPlaylistController::OnMediaStarted(void *data, calldata_t *calldata)
 
 void MixishPlaylistController::HandleEnded()
 {
-	if (!media || handlingEnd)
+	if (!ActiveSource() || handlingEnd)
 		return;
 
 	if (!continuous) {
@@ -256,17 +360,24 @@ void MixishPlaylistController::HandleEnded()
 
 	emit Changed();
 
+	/* Gapless: the next item is already decoded in the idle source, so the
+	 * swap touches only that source - no obs_source_update on the one that
+	 * just ended. Doing it here instead of in a deferred call keeps the
+	 * boundary to this handler's own work. */
+	if (SwapFromPreload())
+		return;
+
 	handlingEnd = true;
 
-	/* Let the media thread finish its end-of-file cleanup before the next
-	 * obs_source_update. The frame that ended stays on screen because the
-	 * media source runs with clear_on_media_end=false. */
+	/* Direct switch: let the media thread finish its end-of-file cleanup
+	 * before the next obs_source_update. The frame that ended stays on
+	 * screen because the media source runs with clear_on_media_end=false. */
 	QTimer::singleShot(0, this, [this]() { AdvanceAfterEnd(); });
 }
 
 void MixishPlaylistController::HandleStarted()
 {
-	if (!media)
+	if (!ActiveSource())
 		return;
 
 	/* Do not cache the source duration here. media_started is emitted
@@ -303,6 +414,12 @@ void MixishPlaylistController::HandleStarted()
 void MixishPlaylistController::AdvanceAfterEnd()
 {
 	handlingEnd = false;
+
+	/* Gapless advance: the next item is already decoded and parked on its
+	 * first frame in the idle source, so the change is a visibility and
+	 * mute swap instead of a file open. */
+	if (SwapFromPreload())
+		return;
 
 	int next = current;
 	while ((next = NextValidIndex(next)) >= 0) {
@@ -412,15 +529,16 @@ void MixishPlaylistController::PlayFirst()
 
 void MixishPlaylistController::PlayPause()
 {
-	if (!media)
+	obs_source_t *active = ActiveSource();
+	if (!active)
 		return;
 
-	switch (obs_source_media_get_state(media.Get())) {
+	switch (obs_source_media_get_state(active)) {
 	case OBS_MEDIA_STATE_PLAYING:
-		obs_source_media_play_pause(media.Get(), true);
+		obs_source_media_play_pause(active, true);
 		break;
 	case OBS_MEDIA_STATE_PAUSED:
-		obs_source_media_play_pause(media.Get(), false);
+		obs_source_media_play_pause(active, false);
 		break;
 	case OBS_MEDIA_STATE_STOPPED:
 	case OBS_MEDIA_STATE_ENDED:
@@ -432,8 +550,11 @@ void MixishPlaylistController::PlayPause()
 
 void MixishPlaylistController::Restart()
 {
-	if (!media)
+	obs_source_t *active = ActiveSource();
+	if (!active)
 		return;
+
+	CancelPreload();
 
 	if (current < 0 || current >= items.size()) {
 		const int first = FirstValidIndex();
@@ -455,14 +576,16 @@ void MixishPlaylistController::Restart()
 		}
 	});
 
-	obs_source_media_restart(media.Get());
+	obs_source_media_restart(active);
 	emit Changed();
 	SavePosition();
+	SchedulePreload();
 }
 
 bool MixishPlaylistController::SwitchTo(int index, bool autoPlay)
 {
-	if (!media || index < 0 || index >= items.size())
+	obs_source_t *active = ActiveSource();
+	if (!active || index < 0 || index >= items.size())
 		return false;
 
 	MixishPlaylistItem &item = items[index];
@@ -488,6 +611,10 @@ bool MixishPlaylistController::SwitchTo(int index, bool autoPlay)
 	item.streamError = false;
 	const int checkToken = ++streamToken;
 
+	/* An explicit switch uses the active source directly and drops any
+	 * preload that was prepared for the old position. */
+	CancelPreload();
+
 	if (autoPlay && gapStartNs == 0) {
 		gapStartNs = os_gettime_ns();
 		gapFromEnd = false;
@@ -505,32 +632,14 @@ bool MixishPlaylistController::SwitchTo(int index, bool autoPlay)
 
 	current = index;
 
-	OBSDataAutoRelease settings = obs_source_get_settings(media.Get());
-	obs_data_set_bool(settings, "looping", false);
-	obs_data_set_bool(settings, "clear_on_media_end", false);
-	obs_data_set_bool(settings, "restart_on_activate", true);
-
-	if (PathIsRemote(item.path)) {
-		obs_data_set_bool(settings, "is_local_file", false);
-		obs_data_set_string(settings, "input", item.path.toUtf8().constData());
-		obs_data_set_string(settings, "input_format", "");
-	} else {
-		obs_data_set_bool(settings, "is_local_file", true);
-		obs_data_set_string(settings, "local_file", item.path.toUtf8().constData());
-		/* A local HLS playlist is a file, but FFmpeg still has to detect
-		 * the container itself. */
-		if (item.stream)
-			obs_data_set_string(settings, "input_format", "");
-	}
-
-	obs_source_update(media.Get(), settings);
+	ApplySourceSettings(active, item);
 
 	if (autoPlay) {
-		const obs_media_state state = obs_source_media_get_state(media.Get());
+		const obs_media_state state = obs_source_media_get_state(active);
 		if (state == OBS_MEDIA_STATE_PAUSED)
-			obs_source_media_play_pause(media.Get(), false);
+			obs_source_media_play_pause(active, false);
 		else if (state != OBS_MEDIA_STATE_PLAYING)
-			obs_source_media_restart(media.Get());
+			obs_source_media_restart(active);
 	}
 
 	if (autoPlay && item.stream) {
@@ -547,10 +656,14 @@ bool MixishPlaylistController::SwitchTo(int index, bool autoPlay)
 			 * HLS endpoint from a working one: ffmpeg_source switches to
 			 * PLAYING before the media thread has opened anything, it emits
 			 * media_started even when the open failed, and it never reports
-			 * OBS_MEDIA_STATE_ERROR. Frames on the source are the only
-			 * honest signal, so a stream that has produced no video yet is
-			 * reported as an error. */
-			if (media && obs_source_get_width(media.Get()) > 0)
+			 * OBS_MEDIA_STATE_ERROR. Arriving data is the only honest
+			 * signal: video from the source width, audio from its audio
+			 * timestamp. Both are required to be absent, so an audio-only
+			 * HLS stream (which never has a video size) is not reported as
+			 * an error while it plays. */
+			obs_source_t *checked = ActiveSource();
+			if (checked && (obs_source_get_width(checked) > 0 ||
+					obs_source_get_audio_timestamp(checked) > 0))
 				return;
 
 			streamItem.streamError = true;
@@ -564,6 +677,9 @@ bool MixishPlaylistController::SwitchTo(int index, bool autoPlay)
 
 	emit CurrentChanged(index);
 	emit Changed();
+
+	if (autoPlay)
+		SchedulePreload();
 
 	if (manager)
 		manager->ControllerChanged();
@@ -621,8 +737,10 @@ void MixishPlaylistController::AddItems(const QVector<MixishPlaylistItem> &newIt
 
 void MixishPlaylistController::RemoveItems(const QVector<int> &indexes)
 {
-	if (!media || indexes.isEmpty())
+	if (!ActiveSource() || indexes.isEmpty())
 		return;
+
+	CancelPreload();
 
 	QVector<int> sorted;
 	for (int index : indexes) {
@@ -655,7 +773,10 @@ void MixishPlaylistController::RemoveItems(const QVector<int> &indexes)
 
 	if (items.isEmpty()) {
 		current = -1;
-		obs_source_media_stop(media.Get());
+		if (media)
+			obs_source_media_stop(media.Get());
+		if (mediaB)
+			obs_source_media_stop(mediaB.Get());
 	} else {
 		int candidate = -1;
 		const int start = qBound(0, anchor, items.size() - 1);
@@ -675,8 +796,11 @@ void MixishPlaylistController::RemoveItems(const QVector<int> &indexes)
 		}
 
 		current = candidate;
-		if (currentRemoved)
-			obs_source_media_stop(media.Get());
+		if (currentRemoved) {
+			obs_source_t *active = ActiveSource();
+			if (active)
+				obs_source_media_stop(active);
+		}
 		if (current >= 0)
 			RestoreCurrent(currentRemoved && playlistVisible);
 	}
@@ -706,6 +830,73 @@ void MixishPlaylistController::MoveItem(int from, int to)
 		manager->QueueEdited(this);
 }
 
+void MixishPlaylistController::ReorderItems(const QVector<int> &order)
+{
+	const int count = items.size();
+	if (order.size() != count || count == 0)
+		return;
+
+	QVector<bool> seen(count, false);
+	bool identity = true;
+	for (int i = 0; i < order.size(); ++i) {
+		const int old = order[i];
+		if (old < 0 || old >= count || seen[old])
+			return;
+		seen[old] = true;
+		if (old != i)
+			identity = false;
+	}
+	if (identity)
+		return;
+
+	QVector<MixishPlaylistItem> reordered;
+	reordered.reserve(count);
+	for (int old : order)
+		reordered.push_back(items[old]);
+	items = reordered;
+
+	if (current >= 0 && current < count)
+		current = order.indexOf(current);
+
+	/* The preload state refers to old positions, so drop it and let the
+	 * normal scheduling prepare the new next item. Nothing is restarted:
+	 * the playing source keeps its file. */
+	CancelPreload();
+
+	emit CurrentChanged(current);
+	emit Changed();
+	if (manager)
+		manager->QueueEdited(this);
+	if (playlistVisible)
+		SchedulePreload();
+}
+
+void MixishPlaylistController::ClearItems()
+{
+	if (items.isEmpty())
+		return;
+
+	CancelPreload();
+	items.clear();
+	current = -1;
+
+	handlingEnd = false;
+	gapStartNs = 0;
+	gapFromEnd = false;
+	gapFromName.clear();
+	++gapToken;
+
+	if (media)
+		obs_source_media_stop(media.Get());
+	if (mediaB)
+		obs_source_media_stop(mediaB.Get());
+
+	emit CurrentChanged(-1);
+	emit Changed();
+	if (manager)
+		manager->QueueEdited(this);
+}
+
 void MixishPlaylistController::ReplaceItem(int index, const MixishPlaylistItem &item)
 {
 	if (index < 0 || index >= items.size())
@@ -715,8 +906,9 @@ void MixishPlaylistController::ReplaceItem(int index, const MixishPlaylistItem &
 	items[index].streamError = false;
 	++streamToken;
 
-	if (index == current && media) {
-		if (obs_source_showing(media.Get()))
+	obs_source_t *active = ActiveSource();
+	if (index == current && active) {
+		if (obs_source_showing(active))
 			SwitchTo(index, true);
 		else
 			SwitchTo(index, false);
@@ -809,7 +1001,8 @@ void MixishPlaylistController::Load(obs_data_t *data)
 
 void MixishPlaylistController::RestoreCurrent(bool autoPlay)
 {
-	if (!media || items.isEmpty())
+	obs_source_t *active = ActiveSource();
+	if (!active || items.isEmpty())
 		return;
 
 	ApplyPlaybackSettings();
@@ -832,8 +1025,8 @@ void MixishPlaylistController::RestoreCurrent(bool autoPlay)
 	 * collection. Only touch the source if the queue points somewhere
 	 * else, so opening a collection does not restart playback. */
 	bool matches = false;
-	if (media) {
-		OBSDataAutoRelease settings = obs_source_get_settings(media.Get());
+	if (active) {
+		OBSDataAutoRelease settings = obs_source_get_settings(active);
 		const char *file = obs_data_get_string(settings, "local_file");
 		const bool local = obs_data_get_bool(settings, "is_local_file");
 		matches = local && file && items[current].path == QString::fromUtf8(file);
@@ -848,9 +1041,265 @@ void MixishPlaylistController::RestoreCurrent(bool autoPlay)
 
 void MixishPlaylistController::Stop()
 {
-	if (!media)
+	CancelPreload();
+
+	if (media)
+		obs_source_media_stop(media.Get());
+	if (mediaB)
+		obs_source_media_stop(mediaB.Get());
+
+	SavePosition();
+}
+
+void MixishPlaylistController::ApplySourceSettings(obs_source_t *source,
+						   const MixishPlaylistItem &item)
+{
+	if (!source)
 		return;
 
-	obs_source_media_stop(media.Get());
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	obs_data_set_bool(settings, "looping", false);
+	obs_data_set_bool(settings, "clear_on_media_end", false);
+	obs_data_set_bool(settings, "restart_on_activate", false);
+	obs_data_set_bool(settings, "close_when_inactive", false);
+
+	if (PathIsRemote(item.path)) {
+		obs_data_set_bool(settings, "is_local_file", false);
+		obs_data_set_string(settings, "input", item.path.toUtf8().constData());
+		obs_data_set_string(settings, "input_format", "");
+	} else {
+		obs_data_set_bool(settings, "is_local_file", true);
+		obs_data_set_string(settings, "local_file", item.path.toUtf8().constData());
+		/* A local HLS playlist is a file, but FFmpeg still has to detect
+		 * the container itself. */
+		if (item.stream)
+			obs_data_set_string(settings, "input_format", "");
+	}
+
+	obs_source_update(source, settings);
+}
+
+int MixishPlaylistController::NextPreloadIndex() const
+{
+	if (!mediaB || items.isEmpty())
+		return -1;
+
+	int next = NextValidIndex(current);
+	if (next < 0 && looping)
+		next = FirstValidIndex();
+	if (next < 0 || next == current)
+		return -1;
+
+	/* Streams have no known length and open slowly, so they keep the
+	 * direct switch path. */
+	if (items[next].stream || items[next].path.isEmpty())
+		return -1;
+
+	return next;
+}
+
+void MixishPlaylistController::CancelPreload()
+{
+	++preloadToken;
+	if (preloadTimer)
+		preloadTimer->stop();
+	preloadIndex = -1;
+	preloadedIndex = -1;
+	preloading = false;
+}
+
+void MixishPlaylistController::SchedulePreload()
+{
+	if (preloadTimer)
+		preloadTimer->stop();
+	preloadIndex = -1;
+	preloadedIndex = -1;
+	preloading = false;
+	++preloadToken;
+
+	if (!mediaB || !playlistVisible || !continuous || items.isEmpty())
+		return;
+	if (current < 0 || current >= items.size())
+		return;
+
+	const int next = NextPreloadIndex();
+	if (next < 0)
+		return;
+
+	/* Preloading needs a known length: the timer has to fire before the
+	 * current item ends. */
+	const double duration = items[current].duration;
+	if (duration < kPreloadMinDuration)
+		return;
+
+	preloadIndex = next;
+	const double delay = duration - kPreloadSeconds;
+	if (preloadTimer) {
+		preloadTimer->start(int(std::max(0.0, delay) * 1000.0));
+		blog(LOG_DEBUG, "Mixish playlist: preloading '%s' in %.0f ms",
+		     ItemLabel(items[next]).toUtf8().constData(), delay * 1000.0);
+	}
+}
+
+void MixishPlaylistController::StartPreload()
+{
+	if (preloadIndex < 0 || preloadIndex >= items.size())
+		return;
+
+	obs_source_t *idle = IdleSource();
+	if (!idle) {
+		preloadIndex = -1;
+		return;
+	}
+
+	const int index = preloadIndex;
+	const int token = ++preloadToken;
+	preloadIndex = -1;
+	preloadedIndex = -1;
+	preloading = true;
+
+	/* The idle source stays hidden and muted while it decodes. */
+	SetSourceVisible(idle, false);
+	SetSourceAudible(idle, false);
+	ApplySourceSettings(idle, items[index]);
+	obs_source_media_restart(idle);
+
+	/* Park it on its first decoded frame: once the source reports a frame
+	 * size (or audio) the decoder is open, so pausing keeps the file ready
+	 * without playing it ahead of the boundary. */
+	const int64_t preloadStartNs = os_gettime_ns();
+	auto *poll = new QTimer(this);
+	poll->setInterval(5);
+	connect(poll, &QTimer::timeout, this, [this, poll, token, index, preloadStartNs]() {
+		if (token != preloadToken) {
+			poll->stop();
+			poll->deleteLater();
+			return;
+		}
+
+		obs_source_t *source = IdleSource();
+		if (!source || index < 0 || index >= items.size()) {
+			poll->stop();
+			poll->deleteLater();
+			preloading = false;
+			return;
+		}
+
+		/* The frame size is cached from the previous file until the new
+		 * one decodes, so wait for at least one frame time before trusting
+		 * it: parking later than that would skip content. */
+		if (os_gettime_ns() - preloadStartNs < 40000000)
+			return;
+		if (obs_source_get_width(source) == 0 &&
+		    obs_source_get_audio_timestamp(source) == 0)
+			return;
+
+		obs_source_media_play_pause(source, true);
+		preloadedIndex = index;
+		preloading = false;
+		poll->stop();
+		poll->deleteLater();
+
+		blog(LOG_INFO, "Mixish playlist: preloaded '%s' for gapless switch",
+		     ItemLabel(items[index]).toUtf8().constData());
+
+		/* Set the parked source going just before the boundary, still
+		 * hidden and muted: the media thread is already producing frames
+		 * by the time the boundary swap happens. */
+		const int preRollMs =
+			int(std::max(0.0, kPreloadSeconds - kPreRollSeconds) * 1000.0);
+		QTimer::singleShot(preRollMs, this, [this, token, index]() {
+			if (token != preloadToken || preloadedIndex != index)
+				return;
+
+			obs_source_t *source = IdleSource();
+			if (!source || index < 0 || index >= items.size())
+				return;
+			if (obs_source_media_get_state(source) != OBS_MEDIA_STATE_PAUSED)
+				return;
+
+			obs_source_media_play_pause(source, false);
+		});
+	});
+	poll->start();
+
+	/* Do not wait forever for a source that never reports a frame; the
+	 * queue then falls back to a direct switch. */
+	QTimer::singleShot(1500, this, [this, token, poll]() {
+		if (token != preloadToken || !preloading)
+			return;
+
+		poll->stop();
+		poll->deleteLater();
+		preloading = false;
+		preloadedIndex = -1;
+		blog(LOG_WARNING, "Mixish playlist: preload timed out, direct switch next");
+	});
+}
+
+bool MixishPlaylistController::SwapFromPreload()
+{
+	if (preloadedIndex < 0 || preloadedIndex >= items.size())
+		return false;
+
+	obs_source_t *outgoing = ActiveSource();
+	obs_source_t *incoming = IdleSource();
+	if (!outgoing || !incoming || incoming == outgoing)
+		return false;
+
+	const int index = preloadedIndex;
+	preloadedIndex = -1;
+	preloadIndex = -1;
+	preloading = false;
+	++preloadToken;
+	handlingEnd = false;
+
+	/* Stop listening to the outgoing source before it is stopped, so its
+	 * own end-of-file signal cannot advance the queue a second time. */
+	DetachSignals();
+
+	/* Visibility and mute change in one step: the incoming source is
+	 * already parked on its first frame and resumes immediately. */
+	/* If the pre-roll already started the decoder this call is a no-op for
+	 * playback; otherwise it starts it now. */
+	const bool wasPlaying = obs_source_media_get_state(incoming) == OBS_MEDIA_STATE_PLAYING;
+
+	SetSourceVisible(outgoing, false);
+	SetSourceAudible(outgoing, false);
+	SetSourceVisible(incoming, true);
+	SetSourceAudible(incoming, true);
+
+	activeSecondary = !activeSecondary;
+	current = index;
+
+	ConnectMedia();
+	if (!wasPlaying)
+		obs_source_media_play_pause(incoming, false);
+	obs_source_media_stop(outgoing);
+
+	/* Report the boundary here: with a pre-rolled item the end->start gap
+	 * is this handoff, and media_started fired before the item ended. */
+	if (gapStartNs > 0) {
+		const double milliseconds = double(os_gettime_ns() - gapStartNs) / 1000000.0;
+		gapStartNs = 0;
+		++gapToken;
+		lastGapMs = milliseconds;
+
+		blog(LOG_INFO, "Mixish playlist: gapless boundary %.1f ms (%s -> %s)", milliseconds,
+		     gapFromName.toUtf8().constData(), ItemLabel(items[current]).toUtf8().constData());
+
+		gapFromName.clear();
+		gapFromEnd = false;
+
+		emit GapMeasured(milliseconds);
+		if (manager)
+			manager->ControllerChanged();
+	}
+
+	emit CurrentChanged(current);
+	emit Changed();
 	SavePosition();
+	SchedulePreload();
+
+	return true;
 }

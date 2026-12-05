@@ -17,9 +17,12 @@
 
 #pragma once
 
+#include <obs.hpp>
+
 #include <QFrame>
 #include <QPointer>
 #include <QStringList>
+#include <QVector>
 
 class MixishSwitcher;
 class QHBoxLayout;
@@ -53,10 +56,18 @@ private:
 	void BuildMaster();
 	void EnsureProgramMixAlive();
 	void RebuildRows();
+	void UpdateAFVStates();
 	void UpdateMasterGain();
 	void SaveMasterConfig();
 
 	MixishSwitcher *switcher = nullptr;
+
+	struct AFVButton {
+		OBSWeakSource source;
+		QPointer<QToolButton> button;
+	};
+
+	QVector<AFVButton> afvButtons;
 
 	QPointer<QWidget> masterHost = nullptr;
 	QPointer<QSlider> masterSlider = nullptr;

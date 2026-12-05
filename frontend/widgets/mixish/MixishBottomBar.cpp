@@ -17,22 +17,46 @@
 
 #include "MixishBottomBar.hpp"
 #include "MixishInputBar.hpp"
+#include "MixishReplayController.hpp"
 #include "MixishSwitcher.hpp"
 #include "MixishTheme.hpp"
 
 #include <obs-frontend-api.h>
 
 #include <QAction>
+#include <QDesktopServices>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QLabel>
 #include <QMenu>
 #include <QPushButton>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 
 #include "moc_MixishBottomBar.cpp"
 
 #include <algorithm>
+
+/* OBS's theme gives a bare QPushButton its own vertical margins, which push the
+ * button a few pixels below the rest of the bar. A fixed-height wrapper row puts
+ * it on the same line as the welded Record/Stream groups. */
+static QFrame *MakeButtonRow(QWidget *parent, QPushButton *button)
+{
+	button->setFixedHeight(MixishTheme::ControlHeight);
+	MixishTheme::Repolish(button);
+
+	auto *row = new QFrame(parent);
+	row->setFixedHeight(MixishTheme::ControlHeight);
+
+	auto *rowLayout = new QHBoxLayout(row);
+	rowLayout->setContentsMargins(0, 0, 0, 0);
+	rowLayout->setSpacing(0);
+	rowLayout->addWidget(button, 0, Qt::AlignVCenter);
+
+	return row;
+}
 
 /* Welds a text button and a trailing icon segment into one split control, so
  * Record and Stream read as a single button with a gear, the same shape as the
@@ -41,18 +65,25 @@ static QFrame *MakeSplitGroup(QWidget *parent, QPushButton *button, QToolButton 
 {
 	button->setProperty("mixishSplit", "start");
 	segment->setProperty("mixishSplit", "end");
+
+	/* Both halves are pinned to the group's exact height, so the gear segment
+	 * cannot float a few pixels above the text button. */
+	button->setFixedHeight(MixishTheme::ControlHeight);
+	segment->setFixedSize(MixishTheme::ControlHeight, MixishTheme::ControlHeight);
+
 	MixishTheme::Repolish(button);
 	MixishTheme::Repolish(segment);
 
 	auto *group = new QFrame(parent);
 	group->setProperty("mixishSplit", "group");
+	group->setFixedHeight(MixishTheme::ControlHeight);
 	MixishTheme::Repolish(group);
 
 	auto *groupLayout = new QHBoxLayout(group);
 	groupLayout->setContentsMargins(0, 0, 0, 0);
 	groupLayout->setSpacing(0);
-	groupLayout->addWidget(button);
-	groupLayout->addWidget(segment);
+	groupLayout->addWidget(button, 0, Qt::AlignVCenter);
+	groupLayout->addWidget(segment, 0, Qt::AlignVCenter);
 
 	return group;
 }
@@ -102,7 +133,84 @@ MixishBottomBar::MixishBottomBar(MixishSwitcher *switcher_, QWidget *parent)
 		if (switcher && switcher->GetInputBar())
 			switcher->GetInputBar()->ShowPlaylistManager();
 	});
-	layout->addWidget(playlistButton);
+	layout->addWidget(MakeButtonRow(this, playlistButton));
+
+	/* Instant replay: the main button saves the last buffer length as a
+	 * file, the gear menu starts/stops the buffer and sets its length. The
+	 * buffer itself is OBS's replay output; see MixishReplayController. */
+	replayButton = new QPushButton(tr("REPLAY"), this);
+	replayButton->setObjectName(QStringLiteral("mixishReplayButton"));
+	MixishTheme::SetVariant(replayButton, "secondary");
+	replayButton->setFixedHeight(MixishTheme::ControlHeight);
+	replayButton->setMinimumWidth(104);
+	replayButton->setFocusPolicy(Qt::NoFocus);
+	connect(replayButton, &QPushButton::clicked, this, [this]() {
+		if (MixishReplayController *replay = switcher->GetReplay())
+			replay->Save();
+		Refresh();
+	});
+
+	replayMenu = new QMenu(this);
+
+	replayToggleAction = replayMenu->addAction(tr("Start replay buffer"));
+	connect(replayToggleAction, &QAction::triggered, this, [this]() {
+		MixishReplayController *replay = switcher->GetReplay();
+		if (!replay)
+			return;
+		if (replay->IsActive())
+			replay->Stop();
+		else
+			replay->Start();
+		Refresh();
+	});
+
+	replayMenu->addSeparator();
+	QMenu *lengthMenu = replayMenu->addMenu(tr("Buffer length"));
+	const int replayLengths[] = {15, 30, 60, 120};
+	for (const int seconds : replayLengths) {
+		QAction *lengthAction = lengthMenu->addAction(tr("%1 seconds").arg(seconds));
+		lengthAction->setCheckable(true);
+		lengthAction->setData(seconds);
+		connect(lengthAction, &QAction::triggered, this, [this, seconds]() {
+			if (MixishReplayController *replay = switcher->GetReplay())
+				replay->SetLengthSeconds(seconds);
+			Refresh();
+		});
+		replayLengthActions.push_back(lengthAction);
+	}
+
+	replayMenu->addSeparator();
+	replayOpenFolderAction = replayMenu->addAction(tr("Open replay folder"));
+	connect(replayOpenFolderAction, &QAction::triggered, this, [this]() {
+		MixishReplayController *replay = switcher->GetReplay();
+		if (!replay || !replay->HasLastFile())
+			return;
+		QDesktopServices::openUrl(
+			QUrl::fromLocalFile(QFileInfo(replay->LastFile()).absolutePath()));
+	});
+
+	replayMenuButton = new QToolButton(this);
+	replayMenuButton->setObjectName(QStringLiteral("mixishReplaySettings"));
+	MixishTheme::SetVariant(replayMenuButton, "icon");
+	replayMenuButton->setIcon(QIcon(QStringLiteral(":/res/images/cogs.svg")));
+	replayMenuButton->setIconSize(QSize(16, 16));
+	replayMenuButton->setPopupMode(QToolButton::InstantPopup);
+	replayMenuButton->setMenu(replayMenu);
+	replayMenuButton->setFixedSize(MixishTheme::ControlHeight, MixishTheme::ControlHeight);
+	replayMenuButton->setFocusPolicy(Qt::NoFocus);
+	replayMenuButton->setToolTip(tr("Replay buffer settings"));
+
+	layout->addWidget(MakeSplitGroup(this, replayButton, replayMenuButton));
+
+	/* Instant Replay is a preview in 0.0.4: the buffer save path works, but
+	 * the automatic queue hand-off and the interactive checks are still
+	 * missing, so the control carries a visible SOON badge. */
+	replaySoonBadge = new QLabel(tr("SOON"), this);
+	replaySoonBadge->setObjectName(QStringLiteral("mixishSoonBadge"));
+	replaySoonBadge->setToolTip(
+		tr("Instant Replay is a preview: saving works, automatic queue hand-off "
+		   "arrives in a later build."));
+	layout->addWidget(replaySoonBadge, 0, Qt::AlignVCenter);
 
 	recordButton = new QPushButton(tr("Record"), this);
 	recordButton->setObjectName(QStringLiteral("mixishRecordButton"));
@@ -211,4 +319,38 @@ void MixishBottomBar::Refresh()
 		MixishTheme::SetState(streamButton, streaming ? "onAir" : "idle");
 	}
 
+	RefreshReplay();
+}
+
+void MixishBottomBar::RefreshReplay()
+{
+	MixishReplayController *replay = switcher ? switcher->GetReplay() : nullptr;
+	if (!replay)
+		return;
+
+	const bool active = replay->IsActive();
+	const bool saving = replay->IsSaving();
+
+	if (replayButton) {
+		replayButton->setText(saving ? tr("SAVING…") : tr("REPLAY"));
+		replayButton->setEnabled(active && replay->IsAvailable() && !saving);
+		MixishTheme::SetState(replayButton, active ? "selected" : "idle");
+		replayButton->setToolTip(
+			active ? tr("Save the last %1 seconds as a replay file").arg(replay->LengthSeconds())
+			       : tr("Start the replay buffer to save replays"));
+	}
+
+	if (replayToggleAction) {
+		replayToggleAction->setText(active ? tr("Stop replay buffer")
+						   : tr("Start replay buffer"));
+		replayToggleAction->setEnabled(replay->IsAvailable() || active);
+	}
+
+	for (QAction *action : replayLengthActions) {
+		if (action)
+			action->setChecked(action->data().toInt() == replay->LengthSeconds());
+	}
+
+	if (replayOpenFolderAction)
+		replayOpenFolderAction->setEnabled(replay->HasLastFile());
 }

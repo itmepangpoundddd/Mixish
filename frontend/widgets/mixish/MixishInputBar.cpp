@@ -147,8 +147,10 @@ MixishInputBar::MixishInputBar(MixishSwitcher *switcher_, OBSBasic *main_, QWidg
 	rebuildTimer->setInterval(120);
 	connect(rebuildTimer, &QTimer::timeout, this, &MixishInputBar::Rebuild);
 
+	/* Tiles render their own live thumbnails; this timer only keeps the
+	 * mute state of the Audio buttons current. */
 	thumbnailTimer = new QTimer(this);
-	thumbnailTimer->setInterval(250);
+	thumbnailTimer->setInterval(500);
 	connect(thumbnailTimer, &QTimer::timeout, this, &MixishInputBar::RequestNextThumbnail);
 	thumbnailTimer->start();
 
@@ -508,16 +510,9 @@ void MixishInputBar::RequestNextThumbnail()
 	if (!isVisible() || tiles.isEmpty())
 		return;
 
-	thumbnailIndex = (thumbnailIndex + 1) % tiles.size();
-
-	/* Ask for every visible tile each tick. OBS's thumbnail manager queues
-	 * these and updates them round-robin, which keeps the previews close to
-	 * real time instead of one tile per second. */
 	for (MixishInputTile *tile : tiles) {
-		if (!tile || !tile->isVisible())
-			continue;
-		tile->RequestThumbnail();
-		tile->RefreshAudioState();
+		if (tile && tile->isVisible())
+			tile->RefreshAudioState();
 	}
 }
 

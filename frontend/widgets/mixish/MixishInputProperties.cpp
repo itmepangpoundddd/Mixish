@@ -17,6 +17,7 @@
 
 #include "MixishInputProperties.hpp"
 #include "MixishTheme.hpp"
+#include "MixishTitleEditor.hpp"
 
 #include <utility/display-helpers.hpp>
 #include <widgets/OBSBasic.hpp>
@@ -37,6 +38,8 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
+#include "MixishSwitcher.hpp"
+
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSpinBox>
@@ -100,10 +103,11 @@ void WritePlaybackOption(obs_source_t *source, const char *key, bool value)
 
 } // namespace
 
-MixishInputProperties::MixishInputProperties(QWidget *parent, OBSBasic *main_, OBSScene scene, OBSSource source_,
-					     int number_)
+MixishInputProperties::MixishInputProperties(QWidget *parent, OBSBasic *main_, MixishSwitcher *switcher_,
+					     OBSScene scene, OBSSource source_, int number_)
 	: QDialog(parent),
 	  main(main_),
+	  switcher(switcher_),
 	  sceneSource(obs_scene_get_source(scene)),
 	  source(source_ ? source_ : sceneSource),
 	  number(number_),
@@ -257,9 +261,28 @@ void MixishInputProperties::BuildUi()
 			connect(restartWithTransitionBox, &QCheckBox::toggled, this, [this](bool on) {
 				WritePlaybackOption(source, "mixish_restart_with_transition", on);
 			});
-			connect(pauseAfterTransitionBox, &QCheckBox::toggled, this, [this](bool on) {
-				WritePlaybackOption(source, "mixish_pause_after_transition", on);
-			});
+					connect(pauseAfterTransitionBox, &QCheckBox::toggled, this, [this](bool on) {
+			WritePlaybackOption(source, "mixish_pause_after_transition", on);
+		});
+		}
+
+		if (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO) {
+			afvStatus = new QLabel(host);
+			afvStatus->setObjectName(QStringLiteral("mixishAfvStatus"));
+			afvStatus->setWordWrap(true);
+			hostLayout->addWidget(afvStatus);
+
+			UpdateAFVStatus();
+
+			if (switcher)
+				connect(switcher, &MixishSwitcher::AFVChanged, this,
+					&MixishInputProperties::UpdateAFVStatus);
+		}
+
+		if (MixishTitle::IsTitleSource(source)) {
+			titleEditor =
+				new MixishTitleEditor(sceneSource, source, host);
+			hostLayout->addWidget(titleEditor, 1);
 		}
 
 		OBSDataAutoRelease settings = obs_source_get_settings(source);
@@ -364,6 +387,31 @@ void MixishInputProperties::UpdateTitle()
 		subtitleLabel->setText(subtitle);
 }
 
+void MixishInputProperties::UpdateAFVStatus()
+{
+	if (!afvStatus)
+		return;
+
+	const bool enabled = MixishSwitcher::IsAFVEnabled(source);
+	const bool muted = switcher && switcher->IsAFVMuted(source);
+
+	QString text;
+	const char *role = "muted";
+	if (!enabled) {
+		text = tr("AFV: Off — this input's audio does not follow Program");
+	} else if (muted) {
+		text = tr("AFV: On — muted, the input is not on Program");
+		role = "afvMuted";
+	} else {
+		text = tr("AFV: On — audio follows video");
+		role = "afvOn";
+	}
+
+	if (afvStatus->text() != text)
+		afvStatus->setText(text);
+	MixishTheme::SetRole(afvStatus, role);
+}
+
 void MixishInputProperties::PopulateSections()
 {
 	if (!sectionList)
@@ -430,9 +478,9 @@ void MixishInputProperties::PopulateSections()
 	}
 
 	if (view)
-		view->setVisible(hasProperties);
+		view->setVisible(hasProperties && !titleEditor);
 	if (emptyLabel)
-		emptyLabel->setVisible(!hasProperties && !playbackGroup);
+		emptyLabel->setVisible(!hasProperties && !playbackGroup && !titleEditor);
 }
 
 void MixishInputProperties::ScrollToSection(QListWidgetItem *item)
@@ -484,6 +532,9 @@ void MixishInputProperties::RestoreDefaults()
 	if (view && !view->DeferUpdate())
 		obs_source_update(source, nullptr);
 
+	if (titleEditor)
+		titleEditor->ResetToDefaults();
+
 	if (view)
 		view->ReloadProperties();
 }
@@ -492,8 +543,11 @@ void MixishInputProperties::RevertChanges()
 {
 	discardChanges = true;
 
-	if (source && !obs_source_removed(source))
+	if (source && !obs_source_removed(source)) {
 		obs_source_reset_settings(source, oldSettings);
+		if (titleEditor)
+			titleEditor->RestoreSnapshot();
+	}
 
 	close();
 }
